@@ -240,6 +240,23 @@ class NroAndPortTests(unittest.TestCase):
                              ["game/game.nro", "game/sub/data.bin"])
             self.assertLess(port.payload_bytes(), port.total_bytes)
 
+    def test_embed_limit_allows_over_4gb(self):
+        from nsp_nrobuilder.port import MAX_EMBED_BYTES, SwitchFile
+        self.assertGreater(MAX_EMBED_BYTES, 4 * 1024**3)
+        self.assertLess(4_500_000_000, MAX_EMBED_BYTES)
+        n = make_nro(nacp.make_default_nacp("Main", "Pub", "1.0", "0100000000000000"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "switch"
+            (root / "demo").mkdir(parents=True)
+            (root / "demo" / "demo.nro").write_bytes(n)
+            port = scan_port(Path(td))
+            port.files.append(SwitchFile("demo/big.bin", MAX_EMBED_BYTES + 1, Path("big.bin")))
+            out = Path(td) / "payload_out"
+            with self.assertRaises(ToolError) as cm:
+                port.extract_payload(out)
+            self.assertIn("слишком велики", str(cm.exception))
+            self.assertFalse(out.exists())
+
 
 class HelperTests(unittest.TestCase):
     def test_title_id(self):

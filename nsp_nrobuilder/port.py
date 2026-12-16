@@ -22,8 +22,11 @@ from .util import (
     validate_rel_path,
 )
 
-# сколько байт максимум можно встроить в RomFS (ограничение формата RomFS — 32-битные смещения)
-MAX_EMBED_BYTES = 3_900_000_000
+# Практический предел встраивания. RomFS/NCA/PFS0 хранят смещения и размеры
+# 64-битными (жёсткий предел NCA — около 2 ТиБ по media-смещениям), поэтому
+# берём большой запас. Реальные ограничения — свободное место на диске
+# (нужно ~2–3 объёма данных) и FAT32: файл NCA/NSP больше 4 ГиБ туда не влезет.
+MAX_EMBED_BYTES = 64 * 1024**3
 
 
 @dataclass
@@ -173,7 +176,7 @@ class PortInfo:
         if total > MAX_EMBED_BYTES:
             raise ToolError(
                 f"Данные порта слишком велики для встраивания: {human_size(total)} "
-                f"(предел RomFS — около {human_size(MAX_EMBED_BYTES)}).\n"
+                f"(предел встраивания — {human_size(MAX_EMBED_BYTES)}).\n"
                 "Используйте режим форвардера: NSP-ярлык + папка switch/ на SD."
             )
         dest_payload_switch_dir.mkdir(parents=True, exist_ok=True)

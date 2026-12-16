@@ -28,6 +28,7 @@ TID_RE = re.compile(r"^[0-9a-f]{16}$")
 TID_MIN = 0x0100000000000000
 TID_MAX = 0x0FFFFFFFFFFFFFFF
 EMBED_MAX_WARN = 1024 * 1024 * 1024  # 1 ГиБ — предупреждаем о размере
+EMBED_FAT32_WARN = 4 * 1024 * 1024 * 1024  # 4 ГиБ — предел одного файла на FAT32
 
 
 @dataclass
@@ -286,6 +287,12 @@ def build_nsp(
             )
             if payload_bytes > EMBED_MAX_WARN:
                 say("  Внимание: встроенный NSP получится очень большим; установка займёт время.")
+            if payload_bytes > EMBED_FAT32_WARN:
+                say(
+                    "  Внимание: встроенные данные больше 4 ГиБ. Устанавливайте NSP по MTP или с "
+                    "exFAT-карты; без сжатия файл NCA/NSP больше 4 ГиБ не поместится на FAT32 "
+                    "(используйте --lz). Временной папке понадобится 2–3 объёма данных."
+                )
             payload_dir = romfs_dir / "payload" / "switch"
             prog_fn(0.0, "Подготовка данных для встраивания…")
             port.extract_payload(payload_dir, progress=lambda f, m: prog_fn(f * 0.45, "Встраивание: " + m))
