@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build output and local artifacts
+out/
+dist/
+loader/build/
+*.log
+*.tmp
+
+# Keys and credentials (never commit)
+prod.keys
+*.keys
+keys/
+keys.dat
+
+# OS / editor junk
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/

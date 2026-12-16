@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__
+from .builder import BuildOptions, default_title_id, build_nsp
+from .errors import ToolError
+from .keys import find_keys_file
+from .paths import DEFAULT_OUT_DIR, find_lz_exe
+from .port import scan_port
+from .util import human_size, open_path_in_explorer
+
+
+def _setup_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    port = scan_port(args.input, main_nro=args.main_nro)
+    print(f"Источник: {port.input_path}")
+    print(f"Тип: {port.kind}")
+    print(f"Порт: {port.port_name}")
+    print(f"Главный NRO: {port.nro_rel} ({human_size(port.nro_size)})")
+    print(f"Путь для запуска: {port.sd_path} ({port.sd_path.encode('utf-8')})")
+    print(f"Название: {port.nro.name or '—'}")
+    print(f"Издатель: {port.nro.publisher or '—'}")
+    print(f"Версия: {port.nro.version or '—'}")
+    print(f"NACP в NRO: {'да' if port.nro.nacp else 'нет'}; иконка: {port.nro.icon_size} Б")
+    print(f"Всего файлов в switch/: {len(port.files)} ({human_size(port.total_bytes)})")
+    payload_files = port.payload_files()
+    print(
+        f"Данных для встраивания: {len(payload_files)} файлов ({human_size(port.payload_bytes())})"
+    )
+    if len(port.candidates) > 1:
+        print("Кандидаты NRO:")
+        for c in port.candidates:
+            mark = " *" if c.rel == port.nro_rel else ""
+            print(f"  - {c.rel} ({human_size(c.size)}){mark}")
+    print(f"Title ID по умолчанию: {default_title_id(port).upper()}")
+    keys = find_keys_file(args.keys)
+    print(f"Ключи: {keys if keys else 'не найдены'}")
+    lz = find_lz_exe(args.lz_exe)
+    print(f"HacBrewPackLZ: {lz if lz else 'не найден'}")
+    return 0
+
+
+def _cmd_build(args: argparse.Namespace) -> int:
+    if args.embed and args.forwarder:
+        raise ToolError("Нельзя одновременно указывать --embed и --forwarder.")
+    mode = "embed" if args.embed else "forwarder"
+    copy_sd: bool | None = None
+    if args.copy_sd:
+        copy_sd = True
+    elif args.no_sd:
+        copy_sd = False
+    opts = BuildOptions(
+        input_path=Path(args.input),
+        output_dir=Path(args.output) if args.output else DEFAULT_OUT_DIR,
+        mode=mode,
+        title=args.title,
+        publisher=args.publisher,
+        version=args.version,
+        title_id=args.title_id,
+        icon_path=Path(args.icon) if args.icon else None,
+        keys_path=Path(args.keys) if args.keys else None,
+        main_nro=args.main_nro,
+        copy_sd=copy_sd,
+        compress_lz=bool(args.lz),
+        lz_exe=Path(args.lz_exe) if args.lz_exe else None,
+        keep_plain=bool(args.keep_plain),
+        keep_temp=bool(args.keep_temp),
+    )
+    result = build_nsp(opts, log=print)
+    print()
+    print("=" * 60)
+    print("Готово!")
+    print(f"  Папка результата : {result.out_dir}")
+    lz_note = " [сжатый HacBrewPackLZ / LZ4]" if result.lz_nsp_path else ""
+    print(f"  NSP для Switch   : {result.nsp_path.name} ({human_size(result.nsp_size)}){lz_note}")
+    if result.plain_nsp_path and result.plain_nsp_path != result.nsp_path:
+        try:
+            plain_size = result.plain_nsp_path.stat().st_size
+        except OSError:
+            plain_size = 0
+        print(f"  Несжатый NSP     : {result.plain_nsp_path.name} ({human_size(plain_size)})")
+    if result.sd_dir:
+        print(f"  Данные на SD     : {result.sd_dir}")
+    print(f"  Режим            : {'встроенные данные (overlay)' if result.mode == 'embed' else 'форвардер'}")
+    print(f"  Title ID         : {result.title_id.upper()}")
+    print("=" * 60)
+    return 0
+
+
+def _cmd_mtp(args: argparse.Namespace) -> int:
+    from . import mtp
+
+    if args.mtp_cmd == "list":
+        devices = mtp.list_mtp_devices(log=print)
+        if not devices:
+            print(
+                "MTP-устройства не найдены.\n"
+                "Запустите на Switch DBI → «Run MTP responder» и подключите консоль по USB."
+            )
+            return 1
+        for d in devices:
+            print(f"Устройство: {d.name}")
+            if not d.storages:
+                print("  (хранилища не видны)")
+            for s in d.storages:
+                free = f", свободно {human_size(s.free_bytes)}" if s.free_bytes is not None else ""
+                print(f"  - {s.display_name}  [{s.kind}]{free}")
+        return 0
+
+    if args.mtp_cmd == "install":
+        nsp = Path(args.nsp)
+        if not nsp.is_file():
+            raise ToolError(f"Файл NSP не найден: {nsp}")
+        print(f"Отправка {nsp.name} ({human_size(nsp.stat().st_size)}) в DBI ({'SD' if args.target == 'sd' else 'NAND'} install)…")
+        status, detail = mtp.install_nsp_mtp(nsp, device_name=args.device, target=args.target, log=print)
+        print(f"Статус: {status} — {detail}")
+        if status == "accepted":
+            print(
+                "DBI принял файл. Установка идёт на консоли — следите за экраном Switch "
+                "и не отключайте кабель до сообщения об успешной установке."
+            )
+        return 0
+
+    if args.mtp_cmd == "copy-sd":
+        src = Path(args.path)
+        switch_dir = src / "switch" if (src / "switch").is_dir() else (src / "SD" / "switch" if (src / "SD" / "switch").is_dir() else src)
+        if not switch_dir.is_dir():
+            raise ToolError(f"Не найдена папка switch/ для отправки: {switch_dir}")
+        print(f"Отправка {switch_dir} → SD Card:/{args.remote.strip('/') or 'switch'}")
+        counter = {"last": None}
+
+        def on_progress(done: int, total: int, name: str) -> None:
+            key = (done, total)
+            if counter["last"] != key and (done == total or done % 5 == 0 or total <= 10):
+                counter["last"] = key
+                print(f"  {done}/{total}: {name}")
+
+        stats = mtp.copy_sd_mtp(
+            switch_dir,
+            device_name=args.device,
+            remote_prefix=args.remote,
+            skip_same_size=not args.force,
+            progress=on_progress,
+            log=print,
+        )
+        print(
+            f"Готово: скопировано {stats['copied']}, пропущено (уже были) {stats['skipped']}, "
+            f"из них с подтверждённым размером {stats['verified']}."
+        )
+        return 0
+
+    raise ToolError("Неизвестная подкоманда mtp")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="nsp-nrobuilder",
+        description="nsp-nrobuilder — упаковка портов Xbox → Switch в NSP (для DBI) и данных switch/ на SD.",
+    )
+    parser.add_argument("--version", action="version", version=f"nsp-nrobuilder {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    # gui
+    p_gui = sub.add_parser("gui", help="Запустить графический интерфейс (по умолчанию)")
+    p_gui.set_defaults(func=lambda a: _run_gui())
+
+    # scan
+    p_scan = sub.add_parser("scan", help="Показать, как распознан порт, и метаданные NRO")
+    p_scan.add_argument("input", help="Папка порта, ZIP-архив или файл .nro")
+    p_scan.add_argument("--main-nro", help="Главный NRO (путь относительно switch/)")
+    p_scan.add_argument("--keys", help="Путь к prod.keys")
+    p_scan.add_argument("--lz-exe", help="Путь к hacbrewpacklz.exe")
+    p_scan.set_defaults(func=_cmd_scan)
+
+    # build
+    p_build = sub.add_parser("build", help="Собрать NSP")
+    p_build.add_argument("input", help="Папка порта, ZIP-архив или файл .nro")
+    p_build.add_argument("-o", "--output", help=f"Папка вывода (по умолчанию {DEFAULT_OUT_DIR})")
+    mode = p_build.add_mutually_exclusive_group()
+    mode.add_argument("--embed", action="store_true", help="Встроить данные порта в NSP (RomFS + overlay-ФС; рекомендуется вместе с --lz)")
+    mode.add_argument("--forwarder", action="store_true", help="Только ярлык-форвардер (~300 КБ), данные кладутся в SD/switch (по умолчанию)")
+    p_build.add_argument("--title", help="Название (по умолчанию из NACP в NRO)")
+    p_build.add_argument("--publisher", help="Издатель")
+    p_build.add_argument("--version", dest="version", help="Версия (DisplayVersion)")
+    p_build.add_argument("--title-id", help="Title ID (16 hex, можно с 0x)")
+    p_build.add_argument("--icon", help="Своя иконка (JPEG/PNG и т.п., будет приведена к 256×256 JPEG)")
+    p_build.add_argument("--keys", help="Путь к prod.keys (иначе автопоиск)")
+    p_build.add_argument("--main-nro", help="Главный NRO (путь относительно switch/)")
+    sd = p_build.add_mutually_exclusive_group()
+    sd.add_argument("--copy-sd", action="store_true", help="Всегда копировать данные в <результат>/SD/switch")
+    sd.add_argument("--no-sd", action="store_true", help="Не копировать данные в <результат>/SD/switch")
+    p_build.add_argument("--lz", action="store_true", help="Сжать NSP через HacBrewPackLZ (рекомендуется с --embed); сжатый NSP заменяет обычный")
+    p_build.add_argument("--lz-exe", help="Путь к hacbrewpacklz.exe")
+    p_build.add_argument("--keep-plain", action="store_true", help="При сжатии оставить рядом несжатый NSP (по умолчанию он удаляется)")
+    p_build.add_argument("--keep-temp", action="store_true", help="Не удалять временную папку сборки")
+    p_build.set_defaults(func=_cmd_build)
+
+    # mtp
+    p_mtp = sub.add_parser("mtp", help="Передача на Switch через MTP-режим DBI")
+    mtp_sub = p_mtp.add_subparsers(dest="mtp_cmd")
+    p_list = mtp_sub.add_parser("list", help="Показать MTP-устройства и хранилища DBI")
+    p_list.set_defaults(func=_cmd_mtp)
+
+    p_inst = mtp_sub.add_parser("install", help="Отправить NSP в DBI (SD Card install / NAND install)")
+    p_inst.add_argument("nsp", help="Путь к .nsp")
+    p_inst.add_argument("--device", help="Имя MTP-устройства (по умолчанию Switch)")
+    p_inst.add_argument("--target", choices=("sd", "nand"), default="sd", help="Куда устанавливать: sd или nand")
+    p_inst.set_defaults(func=_cmd_mtp)
+
+    p_sd = mtp_sub.add_parser("copy-sd", help="Скопировать switch/ на SD-карту через MTP")
+    p_sd.add_argument("path", help="Папка switch/, либо папка с switch/, либо SD/, либо результат сборки")
+    p_sd.add_argument("--device", help="Имя MTP-устройства (по умолчанию Switch)")
+    p_sd.add_argument("--remote", default="switch", help="Куда копировать внутри SD Card (по умолчанию switch)")
+    p_sd.add_argument("--force", action="store_true", help="Копировать все файлы, даже если на SD уже есть файл того же размера")
+    p_sd.set_defaults(func=_cmd_mtp)
+
+    return parser
+
+
+def _run_gui() -> int:
+    try:
+        from .gui import main as gui_main
+    except ImportError as exc:
+        raise ToolError(f"Не удалось запустить графический интерфейс (tkinter): {exc}") from exc
+    return gui_main()
+
+
+def main(argv: list[str] | None = None) -> int:
+    _setup_console()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        argv = ["gui"]
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    if not hasattr(args, "func"):
+        parser.print_help()
+        return 2
+    try:
+        return int(args.func(args) or 0)
+    except ToolError as exc:
+        print(f"\nОшибка: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nОтменено пользователем.", file=sys.stderr)
+        return 130

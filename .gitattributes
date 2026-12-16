@@ -1,0 +1,10 @@
+* text=auto
+*.bat text eol=crlf
+*.exe binary
+*.nsp binary
+*.nro binary
+*.npdm binary
+*.png binary
+*.jpg binary
+*.ico binary
+assets/exefs/main binary

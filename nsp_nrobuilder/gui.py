@@ -1,0 +1,1122 @@
+"""Графический интерфейс nsp-nrobuilder (tkinter)."""
+
+from __future__ import annotations
+
+import io
+import os
+import queue
+import threading
+import traceback
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from PIL import Image, ImageTk
+
+from . import __version__
+from . import mtp as mtp_mod
+from .builder import BuildOptions, BuildResult, build_nsp, default_title_id
+from .errors import ToolError
+from .icon import normalize_icon_bytes, normalize_icon_file, placeholder_icon
+from .keys import find_keys_file
+from .paths import DEFAULT_OUT_DIR, find_lz_exe
+from .port import PortInfo, scan_port
+from .util import human_size, open_path_in_explorer
+
+PREVIEW_SIZE = 128
+AUTO_FIELDS = ("title", "publisher", "version", "tid")
+MUTED = "#555555"
+ACCENT = "#1c4f8a"
+
+
+def enable_dpi_awareness() -> None:
+    """Чёткий интерфейс на мониторах с масштабированием (125%/150%)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # системное DPI-масштабирование
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _preview_photo(jpeg_or_none: bytes | None, title: str = "") -> ImageTk.PhotoImage:
+    img = None
+    if jpeg_or_none:
+        try:
+            img = Image.open(io.BytesIO(jpeg_or_none))
+            img.load()
+        except Exception:
+            img = None
+    if img is None:
+        img = Image.open(io.BytesIO(placeholder_icon(title)))
+        img.load()
+    img = img.convert("RGB").resize((PREVIEW_SIZE, PREVIEW_SIZE), Image.LANCZOS)
+    return ImageTk.PhotoImage(img)
+
+
+class MainWindow(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title(f"nsp-nrobuilder {__version__} — NSP для портов Xbox → Switch")
+
+        self.port: PortInfo | None = None
+        self.result: BuildResult | None = None
+        self.custom_icon_path: Path | None = None
+        self.icon_photo: ImageTk.PhotoImage | None = None
+        self._auto: dict[str, str] = {k: "" for k in AUTO_FIELDS}
+        self._build_queue: queue.Queue = queue.Queue()
+        self._building = False
+        self._closing = False
+        self._wrap_w = 0
+
+        self._create_vars()
+        self._build_ui()
+        self._update_mode_hints()
+        self._refresh_icon_preview()
+        self._poll_build_queue()
+        self.bind("<Configure>", self._on_resize)
+
+        # Размер окна — по фактическим размерам содержимого, но в пределах экрана
+        self.update_idletasks()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        req_w, req_h = self.winfo_reqwidth(), self.winfo_reqheight()
+        w = min(max(req_w + 12, 860), sw - 60)
+        h = min(max(req_h + 48, 620), sh - 80)
+        x = max(0, (sw - w) // 2 - 20)
+        y = max(0, (sh - h) // 2 - 20)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(min(840, w), min(560, h))
+
+    # ------------------------------------------------------------------ vars
+
+    def _create_vars(self) -> None:
+        self.var_source = tk.StringVar()
+        self.var_main_nro = tk.StringVar()
+        self.var_title = tk.StringVar()
+        self.var_publisher = tk.StringVar()
+        self.var_version = tk.StringVar()
+        self.var_tid = tk.StringVar()
+        keys = find_keys_file()
+        self.var_keys = tk.StringVar(value=str(keys) if keys else "")
+        self.var_mode = tk.StringVar(value="forwarder")
+        self.var_lz = tk.BooleanVar(value=False)
+        self.var_copy_sd = tk.BooleanVar(value=True)
+        self.var_output = tk.StringVar(value=str(DEFAULT_OUT_DIR))
+        self.var_progress = tk.DoubleVar(value=0.0)
+        self.var_status = tk.StringVar(value="Выберите порт: папку, ZIP-архив или файл .nro")
+        self.var_info = tk.StringVar(value="Порт не выбран")
+        self.var_icon_source = tk.StringVar(value="Иконка не задана")
+        self.lz_exe = find_lz_exe()
+
+    # -------------------------------------------------------------------- ui
+
+    def _build_ui(self) -> None:
+        style = ttk.Style(self)
+        try:
+            if "vista" in style.theme_names():
+                style.theme_use("vista")
+        except Exception:
+            pass
+
+        outer = ttk.Frame(self, padding=(8, 6))
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(4, weight=1)
+
+        # --- 1. Источник ---
+        src = ttk.LabelFrame(outer, text="1. Порт (источник)", padding=6)
+        src.grid(row=0, column=0, sticky="ew")
+        src.columnconfigure(0, weight=1)
+
+        row = ttk.Frame(src)
+        row.grid(row=0, column=0, sticky="ew")
+        row.columnconfigure(0, weight=1)
+        self.entry_source = ttk.Entry(row, textvariable=self.var_source)
+        self.entry_source.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.entry_source.bind("<Return>", lambda e: self._scan_from_entry())
+        ttk.Button(row, text="Папка…", width=9, command=self._browse_folder).grid(row=0, column=1, padx=1)
+        ttk.Button(row, text="ZIP…", width=8, command=self._browse_zip).grid(row=0, column=2, padx=1)
+        ttk.Button(row, text="NRO…", width=8, command=self._browse_nro).grid(row=0, column=3, padx=(1, 0))
+
+        info_row = ttk.Frame(src)
+        info_row.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        info_row.columnconfigure(1, weight=1)
+        ttk.Label(info_row, text="Распознано:").grid(row=0, column=0, sticky="nw")
+        self.lbl_info = ttk.Label(info_row, textvariable=self.var_info, foreground=ACCENT, wraplength=840, justify="left")
+        self.lbl_info.grid(row=0, column=1, sticky="w", padx=(4, 0))
+
+        nro_row = ttk.Frame(src)
+        nro_row.grid(row=2, column=0, sticky="ew", pady=(3, 0))
+        nro_row.columnconfigure(1, weight=1)
+        ttk.Label(nro_row, text="Главный NRO:").grid(row=0, column=0, sticky="w")
+        self.cmb_main_nro = ttk.Combobox(nro_row, textvariable=self.var_main_nro, state="disabled")
+        self.cmb_main_nro.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        self.cmb_main_nro.bind("<<ComboboxSelected>>", self._on_main_nro_changed)
+
+        # --- 2. Метаданные ---
+        meta = ttk.LabelFrame(outer, text="2. Метаданные для консоли", padding=6)
+        meta.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        meta.columnconfigure(1, weight=3)
+        meta.columnconfigure(3, weight=2)
+
+        ttk.Label(meta, text="Название:").grid(row=0, column=0, sticky="w", pady=2)
+        self.entry_title = ttk.Entry(meta, textvariable=self.var_title)
+        self.entry_title.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(4, 8), pady=2)
+        self.entry_title.bind("<FocusOut>", self._on_title_focus_out)
+
+        ttk.Label(meta, text="Издатель:").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Entry(meta, textvariable=self.var_publisher).grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=2)
+        ttk.Label(meta, text="Версия:").grid(row=1, column=2, sticky="w", pady=2)
+        ttk.Entry(meta, textvariable=self.var_version).grid(row=1, column=3, sticky="ew", padx=(4, 8), pady=2)
+
+        ttk.Label(meta, text="Title ID:").grid(row=2, column=0, sticky="w", pady=2)
+        self.entry_tid = ttk.Entry(meta, textvariable=self.var_tid)
+        self.entry_tid.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(4, 8), pady=2)
+
+        # превью иконки 128×128 (column 4), кнопки и подпись (column 5)
+        self.lbl_icon = ttk.Label(meta, relief="groove", anchor="center")
+        self.lbl_icon.grid(row=0, column=4, rowspan=3, sticky="nw", padx=(2, 8))
+        icon_side = ttk.Frame(meta)
+        icon_side.grid(row=0, column=5, rowspan=3, sticky="nw")
+        ttk.Button(icon_side, text="Своя иконка…", command=self._browse_icon).grid(row=0, column=0, sticky="ew")
+        ttk.Button(icon_side, text="Сбросить (из NRO)", command=self._reset_icon).grid(row=1, column=0, sticky="ew", pady=3)
+        ttk.Label(icon_side, textvariable=self.var_icon_source, foreground=MUTED, wraplength=165, justify="left").grid(
+            row=2, column=0, sticky="w"
+        )
+
+        # --- 3. Ключи и режим ---
+        mode_frame = ttk.LabelFrame(outer, text="3. Режим NSP, ключи и сжатие", padding=6)
+        mode_frame.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        mode_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(mode_frame, text="prod.keys (Lockpick_RCM):").grid(row=0, column=0, sticky="w")
+        keys_row = ttk.Frame(mode_frame)
+        keys_row.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        keys_row.columnconfigure(0, weight=1)
+        ttk.Entry(keys_row, textvariable=self.var_keys).grid(row=0, column=0, sticky="ew")
+        ttk.Button(keys_row, text="Обзор…", command=self._browse_keys).grid(row=0, column=1, padx=(4, 0))
+
+        ttk.Label(mode_frame, text="Режим:").grid(row=1, column=0, sticky="nw", pady=(5, 0))
+        modes = ttk.Frame(mode_frame)
+        modes.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(5, 0))
+        modes.columnconfigure(0, weight=1)
+        ttk.Radiobutton(
+            modes, text="Форвардер — NSP-ярлык ~300 КБ (данные лежат в SD/switch)",
+            variable=self.var_mode, value="forwarder", command=self._on_mode_changed,
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(
+            modes, text="Встроить данные в NSP — данные внутри NSP (RomFS + overlay), можно сжать LZ4",
+            variable=self.var_mode, value="embed", command=self._on_mode_changed,
+        ).grid(row=1, column=0, sticky="w")
+        self.lbl_mode_hint = ttk.Label(modes, text="", foreground=ACCENT, wraplength=760, justify="left")
+        self.lbl_mode_hint.grid(row=2, column=0, sticky="w", pady=(3, 3))
+
+        lz_row = ttk.Frame(modes)
+        lz_row.grid(row=3, column=0, sticky="w")
+        self.chk_lz = ttk.Checkbutton(
+            lz_row, text="Сжать готовый NSP через HacBrewPackLZ (LZ4)", variable=self.var_lz,
+        )
+        self.chk_lz.grid(row=0, column=0, sticky="w")
+        self.lbl_lz_state = ttk.Label(lz_row, text="")
+        self.lbl_lz_state.grid(row=0, column=1, sticky="w", padx=(10, 0))
+
+        self.chk_copy_sd = ttk.Checkbutton(
+            modes, text="Скопировать SD/switch в папку результата (для ручного переноса на карту памяти)",
+            variable=self.var_copy_sd,
+        )
+        self.chk_copy_sd.grid(row=4, column=0, sticky="w", pady=(2, 0))
+
+        # --- папка вывода ---
+        out_frame = ttk.Frame(outer)
+        out_frame.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        out_frame.columnconfigure(1, weight=1)
+        ttk.Label(out_frame, text="Папка вывода:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(out_frame, textvariable=self.var_output).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Button(out_frame, text="Обзор…", command=self._browse_output).grid(row=0, column=2)
+
+        # --- журнал (растягивается) ---
+        log_frame = ttk.LabelFrame(outer, text="Журнал", padding=3)
+        log_frame.grid(row=4, column=0, sticky="nsew", pady=(6, 0))
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+        self.txt_log = ScrolledText(log_frame, height=5, state="disabled", wrap="word", font=("Consolas", 9))
+        self.txt_log.grid(row=0, column=0, sticky="nsew")
+
+        # --- кнопки ---
+        btns = ttk.Frame(outer)
+        btns.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        btns.columnconfigure(2, weight=1)
+        self.btn_build = ttk.Button(btns, text="Собрать NSP", command=self._on_build)
+        self.btn_build.grid(row=0, column=0, ipadx=8)
+        self.btn_open = ttk.Button(btns, text="Открыть папку", command=self._on_open_folder, state="disabled")
+        self.btn_open.grid(row=0, column=1, padx=(6, 0))
+        self.btn_mtp = ttk.Button(btns, text="Отправить через DBI (MTP)…", command=self._open_mtp_dialog)
+        self.btn_mtp.grid(row=0, column=2, sticky="e")
+
+        prog_row = ttk.Frame(outer)
+        prog_row.grid(row=6, column=0, sticky="ew", pady=(5, 0))
+        prog_row.columnconfigure(0, weight=1)
+        self.progress = ttk.Progressbar(prog_row, variable=self.var_progress, maximum=1.0)
+        self.progress.grid(row=0, column=0, sticky="ew")
+        ttk.Label(prog_row, textvariable=self.var_status, foreground="#333333").grid(
+            row=1, column=0, sticky="w", pady=(2, 0)
+        )
+
+        self._log(
+            f"nsp-nrobuilder {__version__}. Выберите порт (папку, ZIP или .nro).\n"
+            "Форвардер — лёгкий NSP-ярлык, данные на SD. «Встроить данные» + HacBrewPackLZ — "
+            "самодостаточный сжатый NSP для установки через DBI."
+        )
+
+    # ------------------------------------------------------------- resizing
+
+    def _on_resize(self, event) -> None:
+        if event.widget is not self:
+            return
+        w = int(event.width)
+        if abs(w - self._wrap_w) < 16:
+            return
+        self._wrap_w = w
+        try:
+            self.lbl_info.configure(wraplength=max(320, w - 120))
+            self.lbl_mode_hint.configure(wraplength=max(320, w - 230))
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------------- logging
+
+    def _log(self, msg: str) -> None:
+        if self._closing:
+            return
+        try:
+            self.txt_log.configure(state="normal")
+            self.txt_log.insert("end", msg.rstrip() + "\n")
+            self.txt_log.see("end")
+            self.txt_log.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------------- scanning
+
+    def _browse_folder(self) -> None:
+        p = filedialog.askdirectory(title="Выберите папку порта (со папкой switch или без)")
+        if p:
+            self._set_source(Path(p))
+
+    def _browse_zip(self) -> None:
+        p = filedialog.askopenfilename(title="Выберите ZIP-архив порта", filetypes=[("ZIP-архив", "*.zip"), ("Все файлы", "*.*")])
+        if p:
+            self._set_source(Path(p))
+
+    def _browse_nro(self) -> None:
+        p = filedialog.askopenfilename(title="Выберите файл .nro", filetypes=[("NRO", "*.nro"), ("Все файлы", "*.*")])
+        if p:
+            self._set_source(Path(p))
+
+    def _scan_from_entry(self) -> None:
+        s = self.var_source.get().strip().strip('"')
+        if s:
+            self._set_source(Path(s))
+
+    def _set_source(self, path: Path) -> None:
+        self.var_source.set(str(path))
+        self._scan_source(keep_custom=False)
+
+    def _scan_source(self, keep_custom: bool = False) -> None:
+        s = self.var_source.get().strip().strip('"')
+        if not s:
+            messagebox.showwarning("nsp-nrobuilder", "Сначала выберите папку порта, ZIP-архив или файл .nro.")
+            return
+        try:
+            self.configure(cursor="watch")
+            self.update_idletasks()
+            port = scan_port(Path(s))
+        except ToolError as exc:
+            self.configure(cursor="")
+            self.port = None
+            self.var_info.set("не распознано")
+            self.cmb_main_nro.configure(state="disabled", values=[])
+            messagebox.showerror("Не удалось распознать порт", str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.configure(cursor="")
+            messagebox.showerror("Ошибка", f"{type(exc).__name__}: {exc}")
+            return
+        self.configure(cursor="")
+        if not keep_custom:
+            self.custom_icon_path = None
+        self._apply_port(port, update_auto_fields=not keep_custom, previous_auto=None)
+
+    def _apply_port(
+        self,
+        port: PortInfo,
+        *,
+        update_auto_fields: bool,
+        previous_auto: dict[str, str] | None,
+    ) -> None:
+        self.port = port
+        cand_values = [c.rel for c in port.candidates]
+        self.cmb_main_nro.configure(values=cand_values, state="readonly" if len(cand_values) > 1 else "disabled")
+        self.var_main_nro.set(port.nro_rel)
+
+        files_n = len(port.files)
+        payload_n = len(port.payload_files())
+        self.var_info.set(
+            f"порт «{port.port_name}» • NRO {port.nro_rel} ({human_size(port.nro_size)}) • "
+            f"файлов: {files_n} ({human_size(port.total_bytes)}), для встраивания: {payload_n} "
+            f"({human_size(port.payload_bytes())}) • запуск: {port.sd_path}"
+        )
+
+        meta = {
+            "title": (port.nro.name or port.port_name).strip(),
+            "publisher": (port.nro.publisher or "Homebrew").strip(),
+            "version": (port.nro.version or "1.0.0").strip(),
+            "tid": default_title_id(port).upper(),
+        }
+        vars_map = {
+            "title": self.var_title,
+            "publisher": self.var_publisher,
+            "version": self.var_version,
+            "tid": self.var_tid,
+        }
+        if update_auto_fields or previous_auto is None:
+            for k in AUTO_FIELDS:
+                vars_map[k].set(meta[k])
+        else:
+            # при смене главного NRO сохраняем поля, изменённые пользователем
+            for k in AUTO_FIELDS:
+                cur = vars_map[k].get().strip()
+                if not cur or cur.upper() == previous_auto.get(k, "").strip().upper():
+                    vars_map[k].set(meta[k])
+                elif k == "tid":
+                    pass
+        self._auto = meta
+        self._update_icon_source()
+        self._refresh_icon_preview()
+        self._log(
+            f"Источник: {port.input_path}\n"
+            f"  порт: {port.port_name}; главный NRO: {port.nro_rel} ({human_size(port.nro_size)})\n"
+            f"  из NRO: название={port.nro.name!r}, издатель={port.nro.publisher!r}, версия={port.nro.version!r}, "
+            f"NACP={'да' if port.nro.nacp else 'нет'}, иконка={port.nro.icon_size} Б\n"
+            f"  Title ID по умолчанию: {meta['tid']}"
+        )
+
+    def _on_main_nro_changed(self, _event=None) -> None:
+        if not self.port:
+            return
+        rel = self.var_main_nro.get().strip()
+        if not rel or rel == self.port.nro_rel:
+            return
+        prev = dict(self._auto)
+        try:
+            new_port = scan_port(self.port.input_path, main_nro=rel)
+        except ToolError as exc:
+            messagebox.showerror("Ошибка", str(exc))
+            self.var_main_nro.set(self.port.nro_rel)
+            return
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка", f"{type(exc).__name__}: {exc}")
+            self.var_main_nro.set(self.port.nro_rel)
+            return
+        self._apply_port(new_port, update_auto_fields=False, previous_auto=prev)
+
+    # -------------------------------------------------------------- icon/meta
+
+    def _browse_icon(self) -> None:
+        p = filedialog.askopenfilename(
+            title="Выберите иконку (будет приведена к 256×256 JPEG)",
+            filetypes=[("Изображения", "*.png *.jpg *.jpeg *.bmp *.webp *.gif *.tif *.tiff"), ("Все файлы", "*.*")],
+        )
+        if not p:
+            return
+        try:
+            raw = normalize_icon_file(p)
+        except ToolError as exc:
+            messagebox.showerror("Ошибка иконки", str(exc))
+            return
+        self.custom_icon_path = Path(p)
+        self._update_icon_source()
+        try:
+            self._show_icon_bytes(raw)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Ошибка иконки", str(exc))
+        self._log(f"Своя иконка: {p} → 256×256 JPEG, {len(raw)} Б")
+
+    def _reset_icon(self) -> None:
+        self.custom_icon_path = None
+        self._update_icon_source()
+        self._refresh_icon_preview()
+
+    def _update_icon_source(self) -> None:
+        if self.custom_icon_path:
+            self.var_icon_source.set(f"Своя иконка: {self.custom_icon_path.name} (256×256 JPEG)")
+        elif self.port and self.port.nro.icon:
+            self.var_icon_source.set("Иконка из NRO (256×256 JPEG)")
+        elif self.port:
+            self.var_icon_source.set("В NRO нет иконки — заглушка с буквами названия")
+        else:
+            self.var_icon_source.set("Иконка не задана")
+
+    def _show_icon_bytes(self, raw: bytes) -> None:
+        self.icon_photo = _preview_photo(raw, self.var_title.get().strip())
+        self.lbl_icon.configure(image=self.icon_photo)
+
+    def _on_title_focus_out(self, _event=None) -> None:
+        if self.custom_icon_path:
+            return
+        if self.port and self.port.nro.icon:
+            return
+        self._refresh_icon_preview()
+
+    def _refresh_icon_preview(self) -> None:
+        raw: bytes | None = None
+        if self.custom_icon_path:
+            try:
+                raw = normalize_icon_file(self.custom_icon_path)
+            except ToolError:
+                raw = None
+        if raw is None and self.port and self.port.nro.icon:
+            try:
+                raw = normalize_icon_bytes(self.port.nro.icon, label="иконку из NRO")
+            except ToolError:
+                raw = None
+        if raw is None:
+            raw = placeholder_icon(self.var_title.get().strip())
+        try:
+            self._show_icon_bytes(raw)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------- mode
+
+    def _on_mode_changed(self) -> None:
+        mode = self.var_mode.get()
+        self.var_copy_sd.set(mode == "forwarder")
+        self._update_mode_hints()
+
+    def _update_mode_hints(self) -> None:
+        mode = self.var_mode.get()
+        found = self.lz_exe is not None
+        if found:
+            self.lbl_lz_state.configure(
+                text=f"найден: {self.lz_exe.name}" if mode == "embed" else f"найден: {self.lz_exe.name}",
+                foreground="#2e6b2e" if mode == "embed" else MUTED,
+            )
+        else:
+            self.lbl_lz_state.configure(text="не найден — положите hacbrewpacklz.exe в bin/", foreground="#a05a00")
+
+        if mode == "embed":
+            self.chk_lz.configure(state="normal")
+            self.lbl_mode_hint.configure(
+                text=(
+                    "Встроенный NSP: данные порта лежат внутри NSP (RomFS) и читаются игрой напрямую "
+                    "через overlay-ФС (сначала SD, затем NSP); при первом запуске ничего не копируется. "
+                    "На SD записываются только сейвы, настройки, логи и новые файлы. "
+                    "LZ4 сжимает и данные порта, уменьшая установленный NSP; нужны сигпатчи и прошивка 12.0.0+. "
+                    "Лимит встраивания — около 3,9 ГБ."
+                )
+            )
+        else:
+            self.chk_lz.configure(state="disabled")
+            self.var_lz.set(False)
+            self.lbl_mode_hint.configure(
+                text=(
+                    "Форвардер — NSP-ярлык (~300 КБ), запускает игру с SD по пути sdmc:/switch/…. "
+                    "Папку SD/switch из результата скопируйте в корень карты памяти или отправьте по MTP. "
+                    "Для форвардера HacBrewPackLZ не используется."
+                )
+            )
+
+    # ---------------------------------------------------------------- browse
+
+    def _browse_keys(self) -> None:
+        p = filedialog.askopenfilename(title="Выберите prod.keys", filetypes=[("Ключи", "*.keys *.dat *.txt"), ("Все файлы", "*.*")])
+        if p:
+            self.var_keys.set(p)
+
+    def _browse_output(self) -> None:
+        p = filedialog.askdirectory(title="Выберите папку для результатов")
+        if p:
+            self.var_output.set(p)
+
+    # ------------------------------------------------------------------ build
+
+    def _on_build(self) -> None:
+        if self._building:
+            return
+        src = self.var_source.get().strip().strip('"')
+        if not src:
+            messagebox.showwarning("Сборка", "Сначала выберите порт: папку, ZIP-архив или файл .nro.")
+            return
+        if not self.port:
+            self._scan_source(keep_custom=bool(self.custom_icon_path))
+            if not self.port:
+                return
+        mode = self.var_mode.get()
+        out_dir = self.var_output.get().strip().strip('"') or str(DEFAULT_OUT_DIR)
+        keys = self.var_keys.get().strip().strip('"')
+        tid = self.var_tid.get().strip()
+        opts = BuildOptions(
+            input_path=Path(src),
+            output_dir=Path(out_dir),
+            mode=mode,
+            title=self.var_title.get().strip() or None,
+            publisher=self.var_publisher.get().strip() or None,
+            version=self.var_version.get().strip() or None,
+            title_id=tid or None,
+            icon_path=self.custom_icon_path,
+            keys_path=Path(keys) if keys else None,
+            main_nro=self.var_main_nro.get().strip() or None,
+            copy_sd=bool(self.var_copy_sd.get()),
+            compress_lz=bool(self.var_lz.get()) and mode == "embed",
+            lz_exe=self.lz_exe,
+            keep_temp=False,
+        )
+        self._building = True
+        self.btn_build.configure(state="disabled")
+        self.btn_open.configure(state="disabled")
+        self.var_progress.set(0.0)
+        self.var_status.set("Сборка…")
+        self._log("\n" + "─" * 60)
+        self._log(f"Сборка NSP ({'встроенные данные' if mode == 'embed' else 'форвардер'})…")
+
+        def worker() -> None:
+            try:
+                res = build_nsp(
+                    opts,
+                    log=lambda m: self._build_queue.put(("log", m)),
+                    progress=lambda f, m: self._build_queue.put(("progress", f, m)),
+                )
+                self._build_queue.put(("done", res))
+            except ToolError as exc:
+                self._build_queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._build_queue.put(("error", f"Непредвиденная ошибка: {type(exc).__name__}: {exc}"))
+                self._build_queue.put(("log", traceback.format_exc()))
+
+        threading.Thread(target=worker, name="nsp-nrobuilder-build", daemon=True).start()
+
+    def _poll_build_queue(self) -> None:
+        if self._closing:
+            return
+        try:
+            while True:
+                item = self._build_queue.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._log(item[1])
+                elif kind == "progress":
+                    frac, msg = item[1], item[2]
+                    try:
+                        self.var_progress.set(max(0.0, min(1.0, float(frac))))
+                    except Exception:
+                        pass
+                    self.var_status.set(msg)
+                elif kind == "done":
+                    self._on_build_done(item[1])
+                elif kind == "error":
+                    self._on_build_error(item[1])
+        except queue.Empty:
+            pass
+        try:
+            self.after(60, self._poll_build_queue)
+        except tk.TclError:
+            pass
+
+    def _on_build_done(self, res: BuildResult) -> None:
+        self._building = False
+        self.result = res
+        try:
+            self.btn_build.configure(state="normal")
+            self.btn_open.configure(state="normal")
+            self.var_progress.set(1.0)
+            self.var_status.set("Готово: " + res.nsp_path.name)
+        except tk.TclError:
+            return
+        self._log("")
+        self._log("Готово!")
+        self._log(f"  Папка результата: {res.out_dir}")
+        lz_note = " (сжатый HacBrewPackLZ / LZ4)" if res.lz_nsp_path else ""
+        self._log(f"  NSP для Switch  : {res.nsp_path.name} ({human_size(res.nsp_size)}){lz_note}")
+        if res.plain_nsp_path and res.plain_nsp_path != res.nsp_path:
+            self._log(f"  Несжатый NSP    : {res.plain_nsp_path.name}")
+        if res.sd_dir:
+            self._log(f"  Данные на SD    : {res.sd_dir}")
+        lines = [
+            f"Папка результата:\n{res.out_dir}\n",
+            f"NSP для установки: {res.nsp_path.name} ({human_size(res.nsp_size)})",
+        ]
+        if res.lz_nsp_path:
+            lines.append("Сжат через HacBrewPackLZ (LZ4). Нужны сигпатчи и прошивка 12.0.0+.")
+        if res.plain_nsp_path and res.plain_nsp_path != res.nsp_path:
+            lines.append(f"Несжатый NSP: {res.plain_nsp_path.name}")
+        if res.sd_dir:
+            lines.append(f"Данные для SD: {res.sd_dir}")
+        if res.mode == "embed":
+            lines.append("\nДанные порта встроены в NSP и читаются из него напрямую (overlay-ФС: SD + NSP).")
+            lines.append("На SD-карту игра запишет только сейвы, настройки, логи и новые файлы.")
+            if not res.lz_nsp_path and self.var_lz.get() and self.lz_exe:
+                lines.append("Сжатый файл не создан — обычный NSP оставлен, подробности в журнале.")
+        else:
+            lines.append("\nНе забудьте скопировать папку SD/switch на карту памяти (или отправьте через MTP).")
+        messagebox.showinfo("NSP готов", "\n".join(lines))
+
+    def _on_build_error(self, msg: str) -> None:
+        self._building = False
+        try:
+            self.btn_build.configure(state="normal")
+            if self.result:
+                self.btn_open.configure(state="normal")
+            self.var_status.set("Ошибка сборки")
+        except tk.TclError:
+            return
+        self._log("Ошибка: " + msg)
+        messagebox.showerror("Ошибка сборки", msg)
+
+    # ------------------------------------------------------------------ open
+
+    def _on_open_folder(self) -> None:
+        target: Path | None = None
+        if self.result and self.result.out_dir.exists():
+            target = self.result.out_dir
+        elif self.var_output.get().strip() and Path(self.var_output.get().strip()).is_dir():
+            target = Path(self.var_output.get().strip())
+        if target:
+            open_path_in_explorer(target)
+
+    # ------------------------------------------------------------------- mtp
+
+    def _open_mtp_dialog(self) -> None:
+        nsp = None
+        switch_dir = None
+        hint = ""
+        if self.result:
+            nsp = self.result.nsp_path
+            if self.result.sd_dir and (self.result.sd_dir / "switch").is_dir():
+                switch_dir = self.result.sd_dir / "switch"
+            elif self.result.mode == "embed":
+                hint = (
+                    "Данные порта уже внутри NSP и читаются из него напрямую — устанавливать нужно "
+                    "только NSP; копировать switch вручную не требуется (на SD пойдут только сейвы и записи игры)."
+                )
+        MtpDialog(self, initial_nsp=nsp, initial_switch=switch_dir, hint=hint)
+
+    def _on_close(self) -> None:
+        self._closing = True
+        self.destroy()
+
+
+# ============================================================================
+# Диалог отправки через DBI (MTP)
+# ============================================================================
+
+class MtpDialog(tk.Toplevel):
+    def __init__(
+        self,
+        parent: MainWindow,
+        *,
+        initial_nsp: Path | None = None,
+        initial_switch: Path | None = None,
+        hint: str = "",
+    ) -> None:
+        super().__init__(parent)
+        self.title("Отправка на Switch через DBI (MTP)")
+        self.transient(parent)
+
+        self._queue: queue.Queue = queue.Queue()
+        self._closing = False
+        self._busy = False
+        self.devices: list[mtp_mod.MtpDevice] = []
+        self.parent_window = parent
+
+        self.var_device = tk.StringVar()
+        self.var_storages = tk.StringVar(value="Поиск устройств…")
+        self.var_nsp = tk.StringVar(value=str(initial_nsp) if initial_nsp else "")
+        self.var_switch = tk.StringVar(value=str(initial_switch) if initial_switch else "")
+        self.var_target = tk.StringVar(value="sd")
+        self.var_skip = tk.BooleanVar(value=True)
+        self.var_progress = tk.DoubleVar(value=0.0)
+        self.var_status = tk.StringVar(value="Готово к работе")
+
+        self._build_ui(hint)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.update_idletasks()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        req_w, req_h = self.winfo_reqwidth(), self.winfo_reqheight()
+        w = min(max(req_w + 12, 760), sw - 60)
+        h = min(max(req_h + 12, 560), sh - 90)
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        x = min(max(0, px + 40), max(0, sw - w - 30))
+        y = min(max(0, py + 30), max(0, sh - h - 60))
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(min(680, w), min(500, h))
+        self.after(60, self._poll)
+        self._refresh_devices()
+
+    def _build_ui(self, hint: str) -> None:
+        outer = ttk.Frame(self, padding=(8, 6))
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(4, weight=1)
+
+        ttk.Label(
+            outer,
+            text=(
+                "На Switch запустите DBI → «Run MTP responder» и подключите USB-кабель. "
+                "Установка идёт на консоли: следите за экраном Switch и не отключайте кабель до завершения."
+            ),
+            wraplength=770, foreground=ACCENT, justify="left",
+        ).grid(row=0, column=0, sticky="w")
+
+        # устройство
+        dev = ttk.LabelFrame(outer, text="Устройство и хранилища DBI", padding=6)
+        dev.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        dev.columnconfigure(1, weight=1)
+        ttk.Label(dev, text="Устройство:").grid(row=0, column=0, sticky="w")
+        self.cmb_device = ttk.Combobox(dev, textvariable=self.var_device, state="readonly")
+        self.cmb_device.grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        self.cmb_device.bind("<<ComboboxSelected>>", lambda e: self._update_storage_text())
+        ttk.Button(dev, text="Обновить", command=self._refresh_devices).grid(row=0, column=2)
+        ttk.Label(dev, textvariable=self.var_storages, foreground="#444444", wraplength=760, justify="left").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(4, 0)
+        )
+
+        # установка NSP
+        inst = ttk.LabelFrame(outer, text="Установить NSP (файл уйдёт в DBI как задача установки)", padding=6)
+        inst.grid(row=2, column=0, sticky="ew", pady=(5, 0))
+        inst.columnconfigure(1, weight=1)
+        ttk.Label(inst, text="NSP:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(inst, textvariable=self.var_nsp).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Button(inst, text="Обзор…", command=self._browse_nsp).grid(row=0, column=2)
+        tgt = ttk.Frame(inst)
+        tgt.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        tgt.columnconfigure(3, weight=1)
+        ttk.Label(tgt, text="Куда:").grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(tgt, text="SD Card install (SD)", variable=self.var_target, value="sd").grid(row=0, column=1, padx=(4, 10))
+        ttk.Radiobutton(tgt, text="NAND install (внутр. память)", variable=self.var_target, value="nand").grid(row=0, column=2)
+        self.btn_install = ttk.Button(tgt, text="Установить NSP через DBI", command=self._start_install)
+        self.btn_install.grid(row=0, column=3, sticky="e")
+
+        # копирование switch
+        sd = ttk.LabelFrame(outer, text="Скопировать данные порта на SD-карту (папка switch)", padding=6)
+        sd.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+        sd.columnconfigure(1, weight=1)
+        ttk.Label(sd, text="Папка switch:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(sd, textvariable=self.var_switch).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Button(sd, text="Обзор…", command=self._browse_switch).grid(row=0, column=2)
+        sd_row = ttk.Frame(sd)
+        sd_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        sd_row.columnconfigure(2, weight=1)
+        self.btn_copy = ttk.Button(sd_row, text="Скопировать switch на SD", command=self._start_copy_sd)
+        self.btn_copy.grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(
+            sd_row, text="Пропускать файлы, уже лежащие на SD с тем же размером", variable=self.var_skip,
+        ).grid(row=0, column=1, sticky="w", padx=(10, 0))
+        if hint:
+            ttk.Label(sd, text=hint, foreground="#a05a00", wraplength=760, justify="left").grid(
+                row=2, column=0, columnspan=3, sticky="w", pady=(4, 0)
+            )
+
+        # прогресс и журнал (растягиваются)
+        bottom = ttk.Frame(outer)
+        bottom.grid(row=4, column=0, sticky="nsew", pady=(5, 0))
+        bottom.columnconfigure(0, weight=1)
+        bottom.rowconfigure(2, weight=1)
+        self.progress = ttk.Progressbar(bottom, variable=self.var_progress, maximum=1.0)
+        self.progress.grid(row=0, column=0, sticky="ew")
+        ttk.Label(bottom, textvariable=self.var_status).grid(row=1, column=0, sticky="w", pady=(2, 3))
+        self.txt_log = ScrolledText(bottom, height=5, state="disabled", wrap="word", font=("Consolas", 9))
+        self.txt_log.grid(row=2, column=0, sticky="nsew")
+
+        btns = ttk.Frame(outer)
+        btns.grid(row=5, column=0, sticky="e", pady=(5, 0))
+        self.btn_close = ttk.Button(btns, text="Закрыть", command=self._on_close)
+        self.btn_close.grid(row=0, column=0)
+
+    # ---- log/progress
+
+    def _log(self, msg: str) -> None:
+        if self._closing:
+            return
+        try:
+            self.txt_log.configure(state="normal")
+            self.txt_log.insert("end", msg.rstrip() + "\n")
+            self.txt_log.see("end")
+            self.txt_log.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        try:
+            self.btn_install.configure(state=state)
+            self.btn_copy.configure(state=state)
+            self.btn_close.configure(state=state)
+        except tk.TclError:
+            pass
+
+    # ---- devices
+
+    def _refresh_devices(self) -> None:
+        if self._busy:
+            return
+        self.var_storages.set("Поиск MTP-устройств…")
+        self._log("Поиск MTP-устройств (DBI → Run MTP responder)…")
+
+        def worker() -> None:
+            try:
+                devs = mtp_mod.list_mtp_devices()
+                self._queue.put(("devices", devs))
+            except ToolError as exc:
+                self._queue.put(("devices_error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("devices_error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-nrobuilder-mtp-list", daemon=True).start()
+
+    def _on_devices(self, devs: list[mtp_mod.MtpDevice]) -> None:
+        self.devices = devs
+        names = [d.name for d in devs]
+        self.cmb_device.configure(values=names, state="readonly" if names else "disabled")
+        prev = self.var_device.get()
+        if names:
+            if prev not in names:
+                chosen = next((d for d in devs if d.is_switch_like), devs[0])
+                self.var_device.set(chosen.name)
+            self._update_storage_text()
+            self._log("Найдены MTP-устройства: " + ", ".join(names))
+        else:
+            self.var_device.set("")
+            self.var_storages.set(
+                "MTP-устройства не найдены. Запустите на Switch DBI → «Run MTP responder» и подключите USB-кабель."
+            )
+            self._log("MTP-устройства не найдены.")
+
+    def _current_device(self) -> mtp_mod.MtpDevice | None:
+        name = self.var_device.get()
+        for d in self.devices:
+            if d.name == name:
+                return d
+        return None
+
+    def _update_storage_text(self) -> None:
+        dev = self._current_device()
+        if dev is None:
+            self.var_storages.set("Устройство не выбрано.")
+            return
+        if not dev.storages:
+            self.var_storages.set(f"{dev.name}: хранилища не видны (проверьте MTP-режим DBI).")
+            return
+        parts = []
+        for s in dev.storages:
+            free = f", свободно {human_size(s.free_bytes)}" if s.free_bytes is not None else ""
+            parts.append(f"{s.display_name} [{s.kind}{free}]")
+        self.var_storages.set(f"{dev.name}: " + "; ".join(parts))
+
+    # ---- browse
+
+    def _browse_nsp(self) -> None:
+        init = str(Path(self.var_nsp.get()).parent) if self.var_nsp.get().strip() else str(DEFAULT_OUT_DIR)
+        p = filedialog.askopenfilename(
+            parent=self, title="Выберите NSP", initialdir=init,
+            filetypes=[("NSP", "*.nsp"), ("Все файлы", "*.*")],
+        )
+        if p:
+            self.var_nsp.set(p)
+
+    def _browse_switch(self) -> None:
+        init = self.var_switch.get().strip()
+        if init and not Path(init).is_dir():
+            init = str(Path(init).parent)
+        p = filedialog.askdirectory(parent=self, title="Выберите папку switch", initialdir=init or None)
+        if p:
+            self.var_switch.set(p)
+
+    # ---- install
+
+    def _start_install(self) -> None:
+        if self._busy:
+            return
+        nsp = self.var_nsp.get().strip().strip('"')
+        if not nsp:
+            messagebox.showwarning("MTP", "Укажите файл NSP для установки.", parent=self)
+            return
+        if not Path(nsp).is_file():
+            messagebox.showerror("MTP", f"Файл NSP не найден:\n{nsp}", parent=self)
+            return
+        if not self.var_device.get():
+            messagebox.showwarning(
+                "MTP",
+                "Switch не найден. Запустите на консоли DBI → «Run MTP responder» и нажмите «Обновить».",
+                parent=self,
+            )
+            return
+        device_name = self.var_device.get()
+        target = self.var_target.get()
+        self._set_busy(True)
+        self.var_progress.set(0.0)
+        where = "SD Card install" if target == "sd" else "NAND install"
+        self.var_status.set(f"Отправка {Path(nsp).name} в DBI ({where})…")
+        self._log(f"Отправка {Path(nsp).name} ({human_size(Path(nsp).stat().st_size)}) → {device_name} / {where}")
+
+        def worker() -> None:
+            try:
+                with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
+                    status, detail = ses.install_nsp(nsp, device_name=device_name, target=target)
+                self._queue.put(("install_done", status, detail))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-nrobuilder-mtp-install", daemon=True).start()
+
+    def _on_install_done(self, status: str, detail: str) -> None:
+        self._set_busy(False)
+        self.var_progress.set(1.0)
+        self.var_status.set("Файл передан в DBI")
+        self._log(f"Статус: {status} — {detail}")
+        msg = (
+            "NSP передан в DBI.\n\n"
+            "Установка выполняется на Switch. Следите за экраном консоли и не отключайте кабель "
+            "до сообщения об успешной установке.\n\n"
+            f"({detail})"
+        )
+        messagebox.showinfo("Передано в DBI", msg, parent=self)
+
+    # ---- copy SD
+
+    def _start_copy_sd(self) -> None:
+        if self._busy:
+            return
+        raw = self.var_switch.get().strip().strip('"')
+        if not raw:
+            messagebox.showwarning("MTP", "Укажите папку switch для копирования на SD.", parent=self)
+            return
+        p = Path(raw)
+        if not p.is_dir():
+            messagebox.showerror("MTP", f"Папка не найдена:\n{p}", parent=self)
+            return
+        if not (p.name.lower() == "switch") and (p / "switch").is_dir():
+            p = p / "switch"
+        if not self.var_device.get():
+            messagebox.showwarning(
+                "MTP",
+                "Switch не найден. Запустите на консоли DBI → «Run MTP responder» и нажмите «Обновить».",
+                parent=self,
+            )
+            return
+        device_name = self.var_device.get()
+        skip = bool(self.var_skip.get())
+        self._set_busy(True)
+        self.var_progress.set(0.0)
+        self.var_status.set("Копирование данных на SD…")
+        self._log(f"Копирование {p} → {device_name} / SD Card / switch (пофайлово)")
+
+        def progress(done: int, total: int, name: str) -> None:
+            self._queue.put(("copy_progress", done, total, name))
+
+        def worker() -> None:
+            try:
+                with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
+                    stats = ses.copy_switch_tree(
+                        p, device_name=device_name, remote_prefix="switch",
+                        skip_same_size=skip, progress=progress,
+                    )
+                self._queue.put(("copy_done", stats))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-nrobuilder-mtp-copy", daemon=True).start()
+
+    def _on_copy_done(self, stats: dict) -> None:
+        self._set_busy(False)
+        self.var_progress.set(1.0)
+        msg = (
+            f"Копирование завершено: файлов {stats['total']}, скопировано {stats['copied']}, "
+            f"пропущено (уже были с тем же размером) {stats['skipped']}."
+        )
+        self.var_status.set(msg)
+        self._log(msg)
+        messagebox.showinfo(
+            "Данные на SD",
+            msg + "\n\nТеперь можно запустить игру из меню Switch (NSP должен быть установлен).",
+            parent=self,
+        )
+
+    # ---- queue
+
+    def _poll(self) -> None:
+        if self._closing:
+            return
+        try:
+            while True:
+                item = self._queue.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._log(item[1])
+                elif kind == "devices":
+                    self._on_devices(item[1])
+                elif kind == "devices_error":
+                    self.var_device.set("")
+                    self.cmb_device.configure(values=[], state="disabled")
+                    self.var_storages.set("Не удалось получить список MTP-устройств.")
+                    self._log("Ошибка поиска устройств: " + item[1])
+                elif kind == "copy_progress":
+                    done, total, name = item[1], item[2], item[3]
+                    try:
+                        self.var_progress.set(done / max(total, 1))
+                    except Exception:
+                        pass
+                    self.var_status.set(f"Копирование на SD: {done}/{total} — {name}")
+                elif kind == "install_done":
+                    self._on_install_done(item[1], item[2])
+                elif kind == "copy_done":
+                    self._on_copy_done(item[1])
+                elif kind == "error":
+                    self._set_busy(False)
+                    self.var_status.set("Ошибка MTP")
+                    self._log("Ошибка: " + item[1])
+                    messagebox.showerror("Ошибка MTP", item[1], parent=self)
+        except queue.Empty:
+            pass
+        try:
+            self.after(60, self._poll)
+        except tk.TclError:
+            pass
+
+    def _on_close(self) -> None:
+        if self._busy:
+            if not messagebox.askyesno(
+                "MTP", "Передача ещё идёт. Закрыть окно? Прерывать передачу не рекомендуется.", parent=self
+            ):
+                return
+        self._closing = True
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+def main() -> int:
+    enable_dpi_awareness()
+    try:
+        app = MainWindow()
+    except tk.TclError as exc:
+        raise ToolError(f"Не удалось открыть окно графического интерфейса: {exc}") from exc
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
