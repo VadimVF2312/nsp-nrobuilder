@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import queue
+import shutil
 import threading
 import traceback
 from pathlib import Path
@@ -21,8 +22,10 @@ from .builder import BuildOptions, BuildResult, build_nsp, default_title_id
 from .errors import ToolError
 from .icon import normalize_icon_bytes, normalize_icon_file, placeholder_icon
 from .keys import find_keys_file
+from .patch import PatchOptions, inspect_nsp, patch_nsp
 from .paths import DEFAULT_OUT_DIR, find_lz_exe
 from .port import PortInfo, scan_port
+from .updater import ApplyResult, UpdatePlan, check_for_updates, download_and_apply_latest
 from .util import human_size, open_path_in_explorer
 
 PREVIEW_SIZE = 128
@@ -258,7 +261,11 @@ class MainWindow(tk.Tk):
         self.btn_open = ttk.Button(btns, text="Открыть папку", command=self._on_open_folder, state="disabled")
         self.btn_open.grid(row=0, column=1, padx=(6, 0))
         self.btn_mtp = ttk.Button(btns, text="Отправить через DBI (MTP)…", command=self._open_mtp_dialog)
-        self.btn_mtp.grid(row=0, column=2, sticky="e")
+        self.btn_mtp.grid(row=0, column=3, padx=(6, 0))
+        self.btn_patch = ttk.Button(btns, text="Изменить NSP...", command=self._open_patch_dialog)
+        self.btn_patch.grid(row=0, column=4, padx=(6, 0))
+        self.btn_update = ttk.Button(btns, text="Обновление...", command=self._open_update_dialog)
+        self.btn_update.grid(row=0, column=5, padx=(6, 0))
 
         prog_row = ttk.Frame(outer)
         prog_row.grid(row=6, column=0, sticky="ew", pady=(5, 0))
@@ -708,6 +715,14 @@ class MainWindow(tk.Tk):
                 )
         MtpDialog(self, initial_nsp=nsp, initial_switch=switch_dir, hint=hint)
 
+    def _open_patch_dialog(self) -> None:
+        initial_nsp = self.result.nsp_path if self.result else None
+        keys = self.var_keys.get().strip() or None
+        PatchDialog(self, initial_nsp=initial_nsp, keys_path=keys)
+
+    def _open_update_dialog(self) -> None:
+        UpdateDialog(self)
+
     def _on_close(self) -> None:
         self._closing = True
         self.destroy()
@@ -1120,3 +1135,562 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# ============================================================================
+# \u0418\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0435 \u0433\u043e\u0442\u043e\u0432\u043e\u0433\u043e NSP
+# ============================================================================
+
+
+class PatchDialog(tk.Toplevel):
+    def __init__(self, parent: MainWindow, *, initial_nsp: Path | None = None, keys_path: str | None = None) -> None:
+        super().__init__(parent)
+        self.title("\u0418\u0437\u043c\u0435\u043d\u0438\u0442\u044c NSP (\u0437\u0430\u043c\u0435\u043d\u0430 NRO / \u0444\u0430\u0439\u043b\u043e\u0432)")
+        self.transient(parent)
+        self.parent_window = parent
+        self._queue: queue.Queue = queue.Queue()
+        self._closing = False
+        self._busy = False
+        self._info = None
+
+        self.var_nsp = tk.StringVar(value=str(initial_nsp) if initial_nsp else "")
+        self.var_keys = tk.StringVar(value=keys_path or (str(find_keys_file()) if find_keys_file() else ""))
+        self.var_replace_nro = tk.StringVar()
+        self.var_title = tk.StringVar()
+        self.var_publisher = tk.StringVar()
+        self.var_version = tk.StringVar()
+        self.var_title_id = tk.StringVar()
+        self.var_icon = tk.StringVar()
+        self.var_output = tk.StringVar(value=str(DEFAULT_OUT_DIR))
+        self.var_status = tk.StringVar(value="\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 NSP \u0438 \u0443\u043a\u0430\u0436\u0438\u0442\u0435, \u0447\u0442\u043e \u0437\u0430\u043c\u0435\u043d\u0438\u0442\u044c.")
+        self.var_progress = tk.DoubleVar(value=0.0)
+        self.var_keep_format = tk.BooleanVar(value=True)
+        self.var_compress = tk.BooleanVar(value=True)
+
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(60, self._poll)
+        self.update_idletasks()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(max(self.winfo_reqwidth() + 20, 860), sw - 60)
+        h = min(max(self.winfo_reqheight() + 20, 620), sh - 90)
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        self.geometry(f"{w}x{h}+{min(max(0, px + 30), max(0, sw - w - 20))}+{min(max(0, py + 20), max(0, sh - h - 40))}")
+        self.minsize(min(780, w), min(560, h))
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self, padding=(8, 6))
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(5, weight=1)
+
+        ttk.Label(
+            outer,
+            text=(
+                "\u041e\u0442\u043a\u0440\u043e\u0439\u0442\u0435 \u0433\u043e\u0442\u043e\u0432\u044b\u0439 NSP, \u0437\u0430\u043c\u0435\u043d\u0438\u0442\u0435 \u043e\u0441\u043d\u043e\u0432\u043d\u043e\u0439 NRO (\u0438\u043b\u0438 \u0434\u0440\u0443\u0433\u0438\u0435 \u0444\u0430\u0439\u043b\u044b \u0432\u043d\u0443\u0442\u0440\u0438 RomFS), "
+                "\u043f\u0440\u0438 \u043d\u0435\u043e\u0431\u0445\u043e\u0434\u0438\u043c\u043e\u0441\u0442\u0438 \u043e\u0431\u043d\u043e\u0432\u0438\u0442\u0435 \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u0435/\u0432\u0435\u0440\u0441\u0438\u044e/\u0438\u043a\u043e\u043d\u043a\u0443 \u0438 \u043f\u0435\u0440\u0435\u0441\u043e\u0431\u0435\u0440\u0438\u0442\u0435 NSP."
+            ),
+            wraplength=820, foreground=ACCENT, justify="left",
+        ).grid(row=0, column=0, sticky="w")
+
+        src = ttk.LabelFrame(outer, text="\u0418\u0441\u0445\u043e\u0434\u043d\u044b\u0439 NSP", padding=6)
+        src.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        src.columnconfigure(1, weight=1)
+        ttk.Label(src, text="NSP:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(src, textvariable=self.var_nsp).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Button(src, text="\u0412\u044b\u0431\u0440\u0430\u0442\u044c...", command=self._browse_nsp).grid(row=0, column=2)
+        ttk.Button(src, text="\u041f\u0440\u043e\u0447\u0438\u0442\u0430\u0442\u044c", command=self._inspect).grid(row=0, column=3, padx=(4, 0))
+
+        ttk.Label(src, text="prod.keys:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Entry(src, textvariable=self.var_keys).grid(row=1, column=1, sticky="ew", padx=(4, 4), pady=(4, 0))
+        ttk.Button(src, text="\u0412\u044b\u0431\u0440\u0430\u0442\u044c...", command=self._browse_keys).grid(row=1, column=2, pady=(4, 0))
+
+        self.lbl_info = ttk.Label(src, text="NSP \u043d\u0435 \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043d.", foreground=MUTED, justify="left")
+        self.lbl_info.grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        repl = ttk.LabelFrame(outer, text="\u0427\u0442\u043e \u0437\u0430\u043c\u0435\u043d\u0438\u0442\u044c", padding=6)
+        repl.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        repl.columnconfigure(1, weight=1)
+        ttk.Label(repl, text="\u041d\u043e\u0432\u044b\u0439 \u043e\u0441\u043d\u043e\u0432\u043d\u043e\u0439 NRO:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(repl, textvariable=self.var_replace_nro).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Button(repl, text="\u0412\u044b\u0431\u0440\u0430\u0442\u044c...", command=self._browse_nro).grid(row=0, column=2)
+        ttk.Label(repl, text="(\u043c\u043e\u0436\u043d\u043e \u043e\u0441\u0442\u0430\u0432\u0438\u0442\u044c \u043f\u0443\u0441\u0442\u044b\u043c, \u0435\u0441\u043b\u0438 \u043c\u0435\u043d\u044f\u0435\u0442\u0435 \u0442\u043e\u043b\u044c\u043a\u043e \u043c\u0435\u0442\u0430\u0434\u0430\u043d\u043d\u044b\u0435/\u0434\u0440\u0443\u0433\u0438\u0435 \u0444\u0430\u0439\u043b\u044b)", foreground=MUTED).grid(row=1, column=0, columnspan=3, sticky="w")
+
+        files = ttk.LabelFrame(outer, text="\u0414\u043e\u043f\u043e\u043b\u043d\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0435 \u0444\u0430\u0439\u043b\u044b RomFS (\u043d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u043e)", padding=6)
+        files.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        files.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(files, columns=("internal", "local"), show="headings", height=4)
+        self.tree.heading("internal", text="\u041f\u0443\u0442\u044c \u0432\u043d\u0443\u0442\u0440\u0438 NSP")
+        self.tree.heading("local", text="\u041b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0439 \u0444\u0430\u0439\u043b")
+        self.tree.column("internal", width=360)
+        self.tree.column("local", width=360)
+        self.tree.grid(row=0, column=0, sticky="ew")
+        fbtn = ttk.Frame(files)
+        fbtn.grid(row=0, column=1, sticky="ns", padx=(6, 0))
+        ttk.Button(fbtn, text="\u0414\u043e\u0431\u0430\u0432\u0438\u0442\u044c \u0437\u0430\u043c\u0435\u043d\u0443...", command=self._add_replacement).pack(fill="x")
+        ttk.Button(fbtn, text="\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u043f\u0443\u0442\u044c \u0438\u0437 NSP...", command=self._add_removal).pack(fill="x", pady=(4, 0))
+        ttk.Button(fbtn, text="\u0423\u0431\u0440\u0430\u0442\u044c \u0432\u044b\u0431\u0440\u0430\u043dное", command=self._remove_replacement).pack(fill="x", pady=(4, 0))
+        ttk.Label(files, text="\u041f\u0440имер пути: romfs/payload/switch/app/config.ini (или payload/switch/...). \u0414ля удаления файла из NSP используйте кнопку «Удалить путь из NSP...»", foreground=MUTED).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        meta = ttk.LabelFrame(outer, text="\u041c\u0435\u0442\u0430\u0434\u0430\u043d\u043d\u044b\u0435 (\u043d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u043e)", padding=6)
+        meta.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        meta.columnconfigure(1, weight=1)
+        meta.columnconfigure(3, weight=1)
+        ttk.Label(meta, text="\u041d\u0430\u0437\u0432\u0430\u043d\u0438\u0435:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(meta, textvariable=self.var_title).grid(row=0, column=1, sticky="ew", padx=(4, 8))
+        ttk.Label(meta, text="\u0418\u0437\u0434\u0430\u0442\u0435\u043b\u044c:").grid(row=0, column=2, sticky="w")
+        ttk.Entry(meta, textvariable=self.var_publisher).grid(row=0, column=3, sticky="ew", padx=(4, 0))
+        ttk.Label(meta, text="\u0412\u0435\u0440\u0441\u0438\u044f:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Entry(meta, textvariable=self.var_version).grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=(4, 0))
+        ttk.Label(meta, text="Title ID:").grid(row=1, column=2, sticky="w", pady=(4, 0))
+        ttk.Entry(meta, textvariable=self.var_title_id).grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=(4, 0))
+        ttk.Label(meta, text="\u0418\u043a\u043e\u043d\u043a\u0430:").grid(row=2, column=0, sticky="w", pady=(4, 0))
+        ttk.Entry(meta, textvariable=self.var_icon).grid(row=2, column=1, sticky="ew", padx=(4, 4), pady=(4, 0))
+        ttk.Button(meta, text="\u0412\u044b\u0431\u0440\u0430\u0442\u044c...", command=self._browse_icon).grid(row=2, column=2, sticky="w", pady=(4, 0))
+
+        out = ttk.LabelFrame(outer, text="\u0420\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442", padding=6)
+        out.grid(row=5, column=0, sticky="nsew", pady=(6, 0))
+        out.columnconfigure(1, weight=1)
+        out.rowconfigure(3, weight=1)
+        ttk.Label(out, text="\u041f\u0430\u043f\u043a\u0430 \u0432\u044b\u0432\u043e\u0434\u0430:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(out, textvariable=self.var_output).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Button(out, text="\u0412\u044b\u0431\u0440\u0430\u0442\u044c...", command=self._browse_output).grid(row=0, column=2)
+
+        fmt = ttk.Frame(out)
+        fmt.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(fmt, text="\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0444\u043e\u0440\u043c\u0430\u0442 \u0438\u0441\u0445\u043e\u0434\u043d\u043e\u0433\u043e NSP (\u0441\u0436\u0430\u0442\u044b\u0439/\u043e\u0431\u044b\u0447\u043d\u044b\u0439)", variable=self.var_keep_format, command=self._sync_format).grid(row=0, column=0, sticky="w")
+        self.chk_compress = ttk.Checkbutton(fmt, text="\u0421\u0436\u0430\u0442\u044c (LZ4)", variable=self.var_compress)
+        self.chk_compress.grid(row=0, column=1, sticky="w", padx=(12, 0))
+        self._sync_format()
+
+        self.progress = ttk.Progressbar(out, variable=self.var_progress, maximum=1.0)
+        self.progress.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 2))
+        ttk.Label(out, textvariable=self.var_status).grid(row=2, column=0, columnspan=3, sticky="w", pady=(22, 0))
+        self.txt_log = ScrolledText(out, height=8, state="disabled", wrap="word", font=("Consolas", 9))
+        self.txt_log.grid(row=3, column=0, columnspan=3, sticky="nsew", pady=(24, 0))
+
+        btns = ttk.Frame(outer)
+        btns.grid(row=6, column=0, sticky="e", pady=(6, 0))
+        self.btn_apply = ttk.Button(btns, text="\u0421\u043e\u0431\u0440\u0430\u0442\u044c \u0438\u0437\u043c\u0435\u043d\u0451\u043d\u043d\u044b\u0439 NSP", command=self._start)
+        self.btn_apply.grid(row=0, column=0, padx=(0, 6))
+        ttk.Button(btns, text="\u0417\u0430\u043a\u0440\u044b\u0442\u044c", command=self._on_close).grid(row=0, column=1)
+
+    def _log(self, msg: str) -> None:
+        if self._closing:
+            return
+        try:
+            self.txt_log.configure(state="normal")
+            self.txt_log.insert("end", msg.rstrip() + "\n")
+            self.txt_log.see("end")
+            self.txt_log.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        try:
+            self.btn_apply.configure(state="disabled" if busy else "normal")
+        except tk.TclError:
+            pass
+
+    def _browse_nsp(self) -> None:
+        p = filedialog.askopenfilename(parent=self, title="\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 NSP", filetypes=[("NSP", "*.nsp"), ("\u0412\u0441\u0435 \u0444\u0430\u0439\u043b\u044b", "*.*")])
+        if p:
+            self.var_nsp.set(p)
+            # auto-inspect when keys are available
+            keys = self.var_keys.get().strip().strip('"')
+            if keys and Path(keys).exists():
+                self._inspect()
+
+    def _browse_keys(self) -> None:
+        p = filedialog.askopenfilename(parent=self, title="\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 prod.keys", filetypes=[("Keys", "*.keys *.dat *.txt"), ("\u0412\u0441\u0435 \u0444\u0430\u0439\u043b\u044b", "*.*")])
+        if p:
+            self.var_keys.set(p)
+
+    def _browse_nro(self) -> None:
+        p = filedialog.askopenfilename(parent=self, title="\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043d\u043e\u0432\u044b\u0439 NRO", filetypes=[("NRO", "*.nro"), ("\u0412\u0441\u0435 \u0444\u0430\u0439\u043b\u044b", "*.*")])
+        if p:
+            self.var_replace_nro.set(p)
+
+    def _browse_icon(self) -> None:
+        p = filedialog.askopenfilename(parent=self, title="\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0438\u043a\u043e\u043d\u043a\u0443", filetypes=[("\u0418\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u044f", "*.png *.jpg *.jpeg *.bmp *.webp"), ("\u0412\u0441\u0435 \u0444\u0430\u0439\u043b\u044b", "*.*")])
+        if p:
+            self.var_icon.set(p)
+
+    def _browse_output(self) -> None:
+        p = filedialog.askdirectory(parent=self, title="\u041f\u0430\u043f\u043a\u0430 \u0434\u043b\u044f \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442\u0430")
+        if p:
+            self.var_output.set(p)
+
+    def _sync_format(self) -> None:
+        state = "disabled" if self.var_keep_format.get() else "normal"
+        try:
+            self.chk_compress.configure(state=state)
+        except tk.TclError:
+            pass
+
+    def _add_replacement(self) -> None:
+        local = filedialog.askopenfilename(parent=self, title="\u041b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0439 \u0444\u0430\u0439\u043b \u0434\u043b\u044f \u0437\u0430\u043c\u0435\u043d\u044b/\u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u0438\u044f")
+        if not local:
+            return
+        suggested = "romfs/payload/switch/"
+        if self._info and self._info.main_nro_internal:
+            suggested = Path(self._info.main_nro_internal).parent.as_posix() + "/"
+        internal = simple_prompt(self, "\u041f\u0443\u0442\u044c \u0432\u043d\u0443\u0442\u0440\u0438 NSP", "\u041a\u0443\u0434\u0430 \u043f\u043e\u043b\u043e\u0436\u0438\u0442\u044c \u0444\u0430\u0439\u043b \u0432\u043d\u0443\u0442\u0440\u0438 NSP (\u043e\u0442\u043d\u043e\u0441\u0438\u0442\u0435\u043b\u044c\u043d\u043e \u043a\u043e\u0440\u043d\u044f NSP):", initial=suggested + Path(local).name)
+        if not internal:
+            return
+        self.tree.insert("", "end", values=(internal.strip(), local))
+
+    def _add_removal(self) -> None:
+        suggested = "romfs/"
+        if self._info and self._info.main_nro_internal:
+            suggested = self._info.main_nro_internal
+        internal = simple_prompt(
+            self,
+            "\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u0438\u0437 NSP",
+            "\u041f\u0443\u0442\u044c \u0432\u043d\u0443\u0442\u0440\u0438 NSP, \u043a\u043e\u0442\u043e\u0440\u044b\u0439 \u043d\u0443\u0436\u043d\u043e \u0443\u0434\u0430\u043b\u0438\u0442\u044c (\u043e\u0442\u043d\u043e\u0441\u0438\u0442\u0435\u043b\u044c\u043d\u043e \u043a\u043e\u0440\u043d\u044f NSP, \u043d\u0430\u043f\u0440. romfs/payload/switch/app/old.bin):",
+            initial=suggested,
+        )
+        if not internal:
+            return
+        self.tree.insert("", "end", values=(internal.strip(), "[\u0443\u0434\u0430\u043b\u0438\u0442\u044c]"))
+
+    def _remove_replacement(self) -> None:
+        for item in self.tree.selection():
+            self.tree.delete(item)
+
+    def _inspect(self) -> None:
+        nsp = self.var_nsp.get().strip().strip('"')
+        if not nsp:
+            messagebox.showwarning("NSP", "\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 NSP.", parent=self)
+            return
+        keys = self.var_keys.get().strip().strip('"') or None
+        self._set_busy(True)
+        self.var_status.set("\u0427\u0442\u0435\u043d\u0438\u0435 NSP...")
+        self._log(f"\u0427\u0442\u0435\u043d\u0438\u0435: {nsp}")
+
+        def worker() -> None:
+            try:
+                info = inspect_nsp(Path(nsp), keys_path=Path(keys) if keys else None)
+                self._queue.put(("info", info))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", str(exc)))
+
+        threading.Thread(target=worker, name="nsp-nrobuilder-inspect", daemon=True).start()
+
+    def _start(self) -> None:
+        if self._busy:
+            return
+        nsp = self.var_nsp.get().strip().strip('"')
+        if not nsp:
+            messagebox.showwarning("NSP", "\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0438\u0441\u0445\u043e\u0434\u043d\u044b\u0439 NSP.", parent=self)
+            return
+        keys = self.var_keys.get().strip().strip('"') or None
+        repl_nro = self.var_replace_nro.get().strip().strip('"') or None
+        replacements = []
+        removals = []
+        for item in self.tree.get_children():
+            internal, local = self.tree.item(item, "values")
+            internal_s = str(internal).strip()
+            local_s = str(local).strip()
+            if not internal_s:
+                continue
+            if local_s == "[\u0443\u0434\u0430\u043b\u0438\u0442\u044c]":
+                removals.append(internal_s)
+            elif local_s:
+                replacements.append((internal_s, Path(local_s)))
+        if not repl_nro and not replacements and not removals and not any([self.var_title.get().strip(), self.var_publisher.get().strip(), self.var_version.get().strip(), self.var_title_id.get().strip(), self.var_icon.get().strip()]):
+            if not messagebox.askyesno("NSP", "\u0418\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u044f \u043d\u0435 \u0437\u0430\u0434\u0430\u043d\u044b. \u041f\u0435\u0440\u0435\u0441\u043e\u0431\u0440\u0430\u0442\u044c NSP \u0431\u0435\u0437 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0439?", parent=self):
+                return
+        compress_lz = None
+        if not self.var_keep_format.get():
+            compress_lz = bool(self.var_compress.get())
+        opts = PatchOptions(
+            nsp_path=Path(nsp),
+            output_dir=Path(self.var_output.get().strip().strip('"') or str(DEFAULT_OUT_DIR)),
+            keys_path=Path(keys) if keys else None,
+            replace_nro=Path(repl_nro) if repl_nro else None,
+            replacements=replacements,
+            remove_files=removals,
+            title=self.var_title.get().strip() or None,
+            publisher=self.var_publisher.get().strip() or None,
+            version=self.var_version.get().strip() or None,
+            title_id=self.var_title_id.get().strip() or None,
+            icon_path=Path(self.var_icon.get().strip().strip('"')) if self.var_icon.get().strip() else None,
+            compress_lz=compress_lz,
+        )
+        self._set_busy(True)
+        self.var_progress.set(0.0)
+        self.var_status.set("\u041f\u0435\u0440\u0435\u0441\u0431\u043e\u0440\u043a\u0430 NSP...")
+        self._log("\n" + "-" * 60)
+
+        def worker() -> None:
+            try:
+                res = patch_nsp(opts, log=lambda m: self._queue.put(("log", m)), progress=lambda f, m: self._queue.put(("progress", f, m)))
+                self._queue.put(("done", res))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", str(exc)))
+
+        threading.Thread(target=worker, name="nsp-nrobuilder-patch", daemon=True).start()
+
+    def _poll(self) -> None:
+        if self._closing:
+            return
+        try:
+            while True:
+                item = self._queue.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._log(item[1])
+                elif kind == "progress":
+                    self.var_progress.set(max(0.0, min(1.0, float(item[1]))))
+                    self.var_status.set(str(item[2]))
+                elif kind == "info":
+                    self._on_info(item[1])
+                elif kind == "done":
+                    self._on_done(item[1])
+                elif kind == "error":
+                    self._set_busy(False)
+                    self.var_status.set("\u041e\u0448\u0438\u0431\u043a\u0430")
+                    self._log("\u041e\u0448\u0438\u0431\u043a\u0430: " + str(item[1]))
+                    messagebox.showerror("\u041e\u0448\u0438\u0431\u043a\u0430", str(item[1]), parent=self)
+        except queue.Empty:
+            pass
+        try:
+            self.after(60, self._poll)
+        except tk.TclError:
+            pass
+
+    def _on_info(self, info) -> None:
+        self._set_busy(False)
+        self._info = info
+        self.var_status.set("NSP \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d.")
+        self.var_title.set(info.title or "")
+        self.var_publisher.set(info.publisher or "")
+        self.var_version.set(info.version or "")
+        self.var_title_id.set(info.title_id.upper() or "")
+        self.var_compress.set(bool(info.is_lz))
+        mode = "\u0441\u0436\u0430\u0442\u044b\u0439 (LZ4)" if info.is_lz else "\u043e\u0431\u044b\u0447\u043d\u044b\u0439"
+        payload = "\u0435\u0441\u0442\u044c" if info.has_payload else "\u043d\u0435\u0442 (\u043f\u043e\u0445\u043e\u0436\u0435 \u043d\u0430 \u0444\u043e\u0440\u0432\u0430\u0440\u0434\u0435\u0440)"
+        main = info.main_nro_internal or "(\u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d)"
+        self.lbl_info.configure(text=f"Title ID: {info.title_id.upper()} | \u0432\u0435\u0440\u0441\u0438\u044f: {info.version} | \u0444\u043e\u0440\u043c\u0430\u0442: {mode} | payload: {payload}\n\u041e\u0441\u043d\u043e\u0432\u043d\u043e\u0439 NRO: {main}", foreground="#333333")
+        self._log(f"Title ID: {info.title_id.upper()}")
+        self._log(f"\u041d\u0430\u0437\u0432\u0430\u043d\u0438\u0435: {info.title} | \u0438\u0437\u0434\u0430\u0442\u0435\u043b\u044c: {info.publisher} | \u0432\u0435\u0440\u0441\u0438\u044f: {info.version}")
+        self._log(f"\u0424\u043e\u0440\u043c\u0430\u0442: {mode}; payload: {payload}")
+        self._log(f"\u041e\u0441\u043d\u043e\u0432\u043d\u043e\u0439 NRO \u0432\u043d\u0443\u0442\u0440\u0438 NSP: {main}")
+        try:
+            shutil.rmtree(info.extracted_dir.parent, ignore_errors=True)
+        except Exception:
+            pass
+
+    def _on_done(self, res) -> None:
+        self._set_busy(False)
+        self.var_progress.set(1.0)
+        self.var_status.set("\u0413\u043e\u0442\u043e\u0432\u043e: " + res.nsp_path.name)
+        self._log(f"\u0413\u043e\u0442\u043e\u0432\u043e: {res.nsp_path}")
+        messagebox.showinfo("\u0413\u043e\u0442\u043e\u0432\u043e", f"NSP \u0441\u043e\u0431\u0440\u0430\u043d:\n{res.nsp_path}\n\nTitle ID: {res.title_id.upper()}\n\u0424\u043e\u0440\u043c\u0430\u0442: {'LZ4' if res.is_lz else '\u043e\u0431\u044b\u0447\u043d\u044b\u0439'}", parent=self)
+
+    def _on_close(self) -> None:
+        if self._busy:
+            if not messagebox.askyesno("NSP", "\u0418\u0434\u0451\u0442 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u044f. \u0417\u0430\u043a\u0440\u044b\u0442\u044c \u043e\u043a\u043d\u043e?", parent=self):
+                return
+        self._closing = True
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+def simple_prompt(parent: tk.Toplevel | tk.Tk, title: str, label: str, *, initial: str = "") -> str | None:
+    dlg = tk.Toplevel(parent)
+    dlg.title(title)
+    dlg.transient(parent)
+    dlg.grab_set()
+    var = tk.StringVar(value=initial)
+    out: dict[str, str | None] = {"value": None}
+
+    frm = ttk.Frame(dlg, padding=10)
+    frm.pack(fill="both", expand=True)
+    ttk.Label(frm, text=label, wraplength=520, justify="left").pack(anchor="w")
+    e = ttk.Entry(frm, textvariable=var, width=72)
+    e.pack(fill="x", pady=(6, 8))
+    e.focus_set()
+    e.selection_range(0, "end")
+
+    btns = ttk.Frame(frm)
+    btns.pack(anchor="e")
+
+    def ok() -> None:
+        out["value"] = var.get().strip()
+        dlg.destroy()
+
+    def cancel() -> None:
+        out["value"] = None
+        dlg.destroy()
+
+    ttk.Button(btns, text="OK", command=ok).pack(side="left")
+    ttk.Button(btns, text="\u041e\u0442\u043c\u0435\u043d\u0430", command=cancel).pack(side="left", padx=(6, 0))
+    dlg.bind("<Return>", lambda e: ok())
+    dlg.bind("<Escape>", lambda e: cancel())
+    dlg.update_idletasks()
+    x = parent.winfo_rootx() + 60
+    y = parent.winfo_rooty() + 60
+    dlg.geometry(f"+{x}+{y}")
+    parent.wait_window(dlg)
+    return out["value"]
+
+
+# ============================================================================
+# \u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u043f\u0440\u043e\u0433\u0440\u0430\u043c\u043c\u044b
+# ============================================================================
+
+
+class UpdateDialog(tk.Toplevel):
+    def __init__(self, parent: MainWindow) -> None:
+        super().__init__(parent)
+        self.title("\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 nsp-nrobuilder")
+        self.transient(parent)
+        self.parent_window = parent
+        self._queue: queue.Queue = queue.Queue()
+        self._closing = False
+        self._busy = False
+        self._plan: UpdatePlan | None = None
+
+        self.var_status = tk.StringVar(value="\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0439...")
+        self.var_progress = tk.DoubleVar(value=0.0)
+
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=1)
+
+        ttk.Label(outer, text="\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0447\u0435\u0440\u0435\u0437 GitHub Releases (VadimVF2312/nsp-nrobuilder).", foreground=ACCENT).grid(row=0, column=0, sticky="w")
+        ttk.Label(outer, textvariable=self.var_status, justify="left", wraplength=700).grid(row=1, column=0, sticky="w", pady=(8, 6))
+        self.txt = ScrolledText(outer, height=14, state="disabled", wrap="word", font=("Consolas", 9))
+        self.txt.grid(row=2, column=0, sticky="nsew")
+        self.progress = ttk.Progressbar(outer, variable=self.var_progress, maximum=1.0)
+        self.progress.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+
+        btns = ttk.Frame(outer)
+        btns.grid(row=4, column=0, sticky="e", pady=(8, 0))
+        self.btn_check = ttk.Button(btns, text="\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c", command=self._check)
+        self.btn_check.grid(row=0, column=0)
+        self.btn_apply = ttk.Button(btns, text="\u0421\u043a\u0430\u0447\u0430\u0442\u044c \u0438 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c", command=self._apply, state="disabled")
+        self.btn_apply.grid(row=0, column=1, padx=(6, 0))
+        ttk.Button(btns, text="\u0417\u0430\u043a\u0440\u044b\u0442\u044c", command=self._on_close).grid(row=0, column=2, padx=(6, 0))
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(60, self._poll)
+        self.update_idletasks()
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        self.geometry(f"760x460+{px + 60}+{py + 60}")
+        self.after(100, self._check)
+
+    def _log(self, msg: str) -> None:
+        if self._closing:
+            return
+        try:
+            self.txt.configure(state="normal")
+            self.txt.insert("end", msg.rstrip() + "\n")
+            self.txt.see("end")
+            self.txt.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        try:
+            self.btn_check.configure(state=state)
+            self.btn_apply.configure(state=("disabled" if busy or not (self._plan and self._plan.update_available) else "normal"))
+        except tk.TclError:
+            pass
+
+    def _check(self) -> None:
+        if self._busy:
+            return
+        self._set_busy(True)
+        self.var_status.set("\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0439...")
+        self._log("\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0439 \u043d\u0430 GitHub...")
+
+        def worker() -> None:
+            try:
+                plan = check_for_updates()
+                self._queue.put(("plan", plan))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", str(exc)))
+
+        threading.Thread(target=worker, name="nsp-nrobuilder-update-check", daemon=True).start()
+
+    def _apply(self) -> None:
+        if self._busy or not self._plan or not self._plan.update_available:
+            return
+        self._set_busy(True)
+        self.var_status.set("\u0421\u043a\u0430\u0447\u0438\u0432\u0430\u043d\u0438\u0435 \u0438 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043a\u0430 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f...")
+        self.var_progress.set(0.1)
+
+        def worker() -> None:
+            try:
+                plan, result = download_and_apply_latest(log=lambda m: self._queue.put(("log", m)))
+                self._queue.put(("applied", plan, result))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", str(exc)))
+
+        threading.Thread(target=worker, name="nsp-nrobuilder-update-apply", daemon=True).start()
+
+    def _poll(self) -> None:
+        if self._closing:
+            return
+        try:
+            while True:
+                item = self._queue.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._log(item[1])
+                elif kind == "plan":
+                    plan: UpdatePlan = item[1]
+                    self._plan = plan
+                    self._set_busy(False)
+                    if plan.update_available:
+                        self.var_status.set(f"\u0414\u043e\u0441\u0442\u0443\u043f\u043d\u0430 \u043d\u043e\u0432\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f {plan.latest.version} (\u0443 \u0432\u0430\u0441 {plan.local_version}).")
+                        self._log(f"\u0414\u043e\u0441\u0442\u0443\u043f\u043d\u0430 \u043d\u043e\u0432\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f: {plan.latest.version} (\u0442\u0435\u043a\u0443\u0449\u0430\u044f {plan.local_version})")
+                        if plan.asset:
+                            self._log(f"\u041f\u0430\u043a\u0435\u0442: {plan.asset.name} ({human_size(plan.asset.size)})")
+                        if plan.latest.body:
+                            self._log("\n\u041e\u043f\u0438\u0441\u0430\u043d\u0438\u0435 \u0440\u0435\u043b\u0438\u0437\u0430:\n" + plan.latest.body.strip()[:4000])
+                    else:
+                        self.var_status.set(f"\u0423\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0430 \u0430\u043a\u0442\u0443\u0430\u043b\u044c\u043d\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f ({plan.local_version}).")
+                        self._log(f"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0439 \u043d\u0435\u0442. \u0422\u0435\u043a\u0443\u0449\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f: {plan.local_version}")
+                    self._set_busy(False)
+                elif kind == "applied":
+                    plan, result = item[1], item[2]
+                    self._set_busy(False)
+                    self.var_progress.set(1.0)
+                    if result is None:
+                        self.var_status.set(f"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0439 \u043d\u0435\u0442 ({plan.local_version}).")
+                    else:
+                        self.var_status.set(f"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043e: {plan.local_version} -> {plan.latest.version}. \u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u043f\u0440\u043e\u0433\u0440\u0430\u043c\u043c\u0443.")
+                        self._log(f"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u043e \u0444\u0430\u0439\u043b\u043e\u0432: {len(result.updated_files)}; \u0434\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043e: {len(result.added_files)}")
+                        if result.backup_dir:
+                            self._log(f"\u0420\u0435\u0437\u0435\u0440\u0432\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f: {result.backup_dir}")
+                        messagebox.showinfo("\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435", f"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043e: {plan.local_version} -> {plan.latest.version}\n\n\u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 nsp-nrobuilder.", parent=self)
+                elif kind == "error":
+                    self._set_busy(False)
+                    self.var_status.set("\u041e\u0448\u0438\u0431\u043a\u0430 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f.")
+                    self._log("\u041e\u0448\u0438\u0431\u043a\u0430: " + str(item[1]))
+                    messagebox.showerror("\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435", str(item[1]), parent=self)
+        except queue.Empty:
+            pass
+        try:
+            self.after(60, self._poll)
+        except tk.TclError:
+            pass
+
+    def _on_close(self) -> None:
+        if self._busy:
+            if not messagebox.askyesno("\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435", "\u0418\u0434\u0451\u0442 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u044f. \u0417\u0430\u043a\u0440\u044b\u0442\u044c \u043e\u043a\u043d\u043e?", parent=self):
+                return
+        self._closing = True
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass

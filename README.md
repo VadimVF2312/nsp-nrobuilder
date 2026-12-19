@@ -52,6 +52,8 @@
 4. **Папка вывода** — куда положить результат (по умолчанию `out/` рядом с инструментом).
 5. Нажмите **«Собрать NSP»**. По завершении появится окно с путями; кнопка **«Открыть папку»** откроет результат в Проводнике.
 6. Кнопка **«Отправить через DBI (MTP)…»** — передача на Switch (см. раздел 5).
+7. Кнопка **«Изменить NSP...»** — открывает готовый NSP, позволяет заменить основной NRO (или другие файлы внутри RomFS), обновить название/версию/иконку/Title ID и пересобрать NSP.
+8. Кнопка **«Обновление...»** — проверяет GitHub Releases и скачивает/применяет обновление программы (см. раздел 7).
 
 ---
 
@@ -135,6 +137,12 @@ out/
 py -3.12 nsp-nrobuilder.py mtp list
 py -3.12 nsp-nrobuilder.py mtp install "out\...\Игра [TITLEID].nsp" --target sd
 py -3.12 nsp-nrobuilder.py mtp copy-sd "out\...\SD\switch" --remote switch
+
+# патч готового NSP
+py -3.12 nsp-nrobuilder.py patch "out\...\Игра [TITLEID].nsp" --replace-nro "build\new.nro"
+
+# обновление программы
+py -3.12 nsp-nrobuilder.py update --check
 ```
 
 Особенности реализации MTP: обнаружение и просмотр — через оболочку Windows (`Shell.Application`, «Этот компьютер»), копирование — через `IFileOperation` без диалогов; для хранилищ-установщиков (`SD Card install`, `NAND install`) DBI удаляет элемент сразу после приёма, поэтому размер не проверяется — подтверждается только факт передачи. Для `SD Card` размер проверяется до стабилизации. Запись поверх существующего файла выполняется через удаление старого элемента.
@@ -148,7 +156,53 @@ py -3.12 nsp-nrobuilder.py mtp copy-sd "out\...\SD\switch" --remote switch
 
 ---
 
-## 6. Командная строка
+## 6. Изменение готового NSP
+
+Можно открыть уже собранный `.nsp`, заменить в нём основной NRO (например, новую версию порта), добавить/заменить файлы внутри RomFS, обновить метаданные/иконку и пересобрать NSP.
+
+* Исходный NSP распаковывается через `hacbrewpacklz extract` (нужен `prod.keys`).
+* По умолчанию сохраняется формат исходного NSP (сжатый LZ4 или обычный); можно переопределить `--lz` / `--no-lz`.
+* Если новые метаданные не заданы, берутся значения из исходного NSP/control.nacp.
+* Для embed-NSP основной NRO определяется по `romfs/nextNroPath` (`sdmc:/switch/<...>` -> `romfs/payload/switch/<...>`).
+
+CLI:
+
+```powershell
+# заменить основной NRO в готовом NSP
+py -3.12 nsp-nrobuilder.py patch "game.nsp" --replace-nro "new_port.nro" --keys "C:\Users\<user>\.switch\prod.keys" -o "game_patched.nsp"
+
+# обновить версию/название без замены NRO
+py -3.12 nsp-nrobuilder.py patch "game.nsp" --version 1.2.0 --title "My Port v1.2"
+
+# заменить/добавить произвольный файл внутри RomFS
+py -3.12 nsp-nrobuilder.py patch "game.nsp" --replace-file romfs/payload/switch/app/config.ini ".\config.ini"
+```
+
+---
+
+## 7. Обновление программы
+
+В GUI кнопка **«Обновление...»** проверяет последний релиз GitHub (`VadimVF2312/nsp-nrobuilder`). В CLI:
+
+```powershell
+py -3.12 nsp-nrobuilder.py update --check   # только проверить
+py -3.12 nsp-nrobuilder.py update           # скачать и применить
+```
+
+Как это работает:
+
+* Берётся последний GitHub Release.
+* Если в релизе есть asset-патч (`*.zip` с `delta`/`patch` в имени и подходящей версией), используется он; иначе скачивается обычный zip релиза.
+* При наличии `*.sha256`/digest проверяется хэш.
+* Перед заменой файлов создаётся резервная копия в `out/_update_backup/<версия>/`.
+* Не трогаются `out/`, `prod.keys`/`keys.dat`, `.git`, кэши.
+* После установки нужно перезапустить программу.
+
+> Примечание: это обновление через пакет релиза (полный zip или delta-zip из release assets). Для настоящих бинарных патчей нужно публиковать соответствующий delta-ассет в релизе.
+
+---
+
+## 8. Командная строка
 
 ```
 py -3.12 nsp-nrobuilder.py                         # GUI (то же, что "gui")
@@ -180,7 +234,7 @@ py -3.12 nsp-nrobuilder.py build "D:\Ports\game.nro" --title "My Game" --title-i
 
 ---
 
-## 7. Структура проекта
+## 9. Структура проекта
 
 ```
 nsp-nrobuilder.py / nsp-nrobuilder.pyw / Запустить.bat   точки входа
@@ -205,7 +259,7 @@ tools\nstool.exe -k prod.keys -x out\nca "out\...\Игра [TITLEID].nsp"
 
 ---
 
-## 8. Частые проблемы
+## 10. Частые проблемы
 
 | Симптом | Решение |
 |---|---|
@@ -222,7 +276,7 @@ tools\nstool.exe -k prod.keys -x out\nca "out\...\Игра [TITLEID].nsp"
 
 ---
 
-## 9. Лицензии и благодарности
+## 11. Лицензии и благодарности
 
 Инструмент неофициальный, не связан с Nintendo. «Nintendo Switch», «Xbox» — товарные знаки соответствующих владельцев. Ключи Nintendo в комплект не входят.
 

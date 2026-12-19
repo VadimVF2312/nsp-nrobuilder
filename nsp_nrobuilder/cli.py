@@ -8,6 +8,7 @@ from . import __version__
 from .builder import BuildOptions, default_title_id, build_nsp
 from .errors import ToolError
 from .keys import find_keys_file
+from .patch import PatchOptions, patch_nsp
 from .paths import DEFAULT_OUT_DIR, find_lz_exe
 from .port import scan_port
 from .util import human_size, open_path_in_explorer
@@ -93,6 +94,81 @@ def _cmd_build(args: argparse.Namespace) -> int:
         print(f"  Данные на SD     : {result.sd_dir}")
     print(f"  Режим            : {'встроенные данные (overlay)' if result.mode == 'embed' else 'форвардер'}")
     print(f"  Title ID         : {result.title_id.upper()}")
+    print("=" * 60)
+    return 0
+
+
+def _cmd_update(args: argparse.Namespace) -> int:
+    from .updater import check_for_updates, download_and_apply_latest
+
+    if args.check:
+        plan = check_for_updates(repo=args.repo)
+        print(f"\u0422\u0435\u043a\u0443\u0449\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f:  {plan.local_version}")
+        print(f"\u041f\u043e\u0441\u043b\u0435\u0434\u043d\u044f\u044f \u0432\u0435\u0440\u0441\u0438\u044f: {plan.latest.version} ({plan.latest.tag})")
+        if plan.latest.name:
+            print(f"\u0420\u0435\u043b\u0438\u0437: {plan.latest.name}")
+        if plan.latest.html_url:
+            print(f"\u0421\u0442\u0440\u0430\u043d\u0438\u0446\u0430: {plan.latest.html_url}")
+        if plan.update_available:
+            print("\u0421\u0442\u0430\u0442\u0443\u0441: \u0434\u043e\u0441\u0442\u0443\u043f\u043d\u043e \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435.")
+            if plan.asset:
+                print(f"\u041f\u0430\u043a\u0435\u0442: {plan.asset.name} ({human_size(plan.asset.size)})")
+            return 0
+        print("\u0421\u0442\u0430\u0442\u0443\u0441: \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0430 \u0430\u043a\u0442\u0443\u0430\u043b\u044c\u043d\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f.")
+        return 0
+
+    plan, result = download_and_apply_latest(repo=args.repo, log=print)
+    if result is None:
+        return 0
+    print()
+    print("=" * 60)
+    print(f"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043e: {plan.local_version} -> {plan.latest.version}")
+    print(f"\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u043e \u0444\u0430\u0439\u043b\u043e\u0432: {len(result.updated_files)}")
+    print(f"\u0414\u043e\u0431\u0430\u0432\u043b\u0435\u043d\u043e \u0444\u0430\u0439\u043b\u043e\u0432: {len(result.added_files)}")
+    if result.backup_dir:
+        print(f"\u0420\u0435\u0437\u0435\u0440\u0432\u043d\u0430\u044f \u043a\u043e\u043f\u0438\u044f \u0437\u0430\u043c\u0435\u043d\u0451\u043d\u043d\u044b\u0445 \u0444\u0430\u0439\u043b\u043e\u0432: {result.backup_dir}")
+    print("\u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 nsp-nrobuilder, \u0447\u0442\u043e\u0431\u044b \u0438\u0441\u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u044c \u043d\u043e\u0432\u0443\u044e \u0432\u0435\u0440\u0441\u0438\u044e.")
+    print("=" * 60)
+    return 0
+
+
+def _cmd_patch(args: argparse.Namespace) -> int:
+    replacements = [(a, Path(b)) for a, b in (args.replace_file or [])]
+    removals = list(args.remove_file or [])
+    compress_lz = None
+    if args.lz:
+        compress_lz = True
+    elif args.no_lz:
+        compress_lz = False
+    opts = PatchOptions(
+        nsp_path=Path(args.nsp),
+        output_path=Path(args.output) if args.output else None,
+        output_dir=Path(args.output_dir) if args.output_dir else None,
+        keys_path=Path(args.keys) if args.keys else None,
+        replace_nro=Path(args.replace_nro) if args.replace_nro else None,
+        replacements=replacements,
+        remove_files=removals,
+        title=args.title,
+        publisher=args.publisher,
+        version=args.version,
+        title_id=args.title_id,
+        icon_path=Path(args.icon) if args.icon else None,
+        compress_lz=compress_lz,
+        lz_exe=Path(args.lz_exe) if args.lz_exe else None,
+        keep_temp=bool(args.keep_temp),
+    )
+    result = patch_nsp(opts, log=print)
+    print()
+    print("=" * 60)
+    print("\u0413\u043e\u0442\u043e\u0432\u043e!")
+    print(f"  NSP:      {result.nsp_path}")
+    print(f"  Title ID: {result.title_id.upper()}")
+    print(f"  \u0412\u0435\u0440\u0441\u0438\u044f:   {result.version}")
+    print(f"  \u0424\u043e\u0440\u043c\u0430\u0442:   {'LZ4 (\u0441\u0436\u0430\u0442\u044b\u0439)' if result.is_lz else '\u043e\u0431\u044b\u0447\u043d\u044b\u0439'}")
+    if result.replaced:
+        print("  \u0418\u0437\u043c\u0435\u043d\u0435\u043d\u043e:")
+        for r in result.replaced:
+            print(f"    - {r}")
     print("=" * 60)
     return 0
 
@@ -205,8 +281,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--keep-temp", action="store_true", help="Не удалять временную папку сборки")
     p_build.set_defaults(func=_cmd_build)
 
+    # patch
+    p_patch = sub.add_parser("patch", help="\u0418\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u0433\u043e\u0442\u043e\u0432\u044b\u0439 NSP: \u0437\u0430\u043c\u0435\u043d\u0438\u0442\u044c NRO/\u0444\u0430\u0439\u043b\u044b, \u043e\u0431\u043d\u043e\u0432\u0438\u0442\u044c \u043c\u0435\u0442\u0430\u0434\u0430\u043d\u043d\u044b\u0435")
+    p_patch.add_argument("nsp", help="\u0418\u0441\u0445\u043e\u0434\u043d\u044b\u0439 .nsp")
+    p_patch.add_argument("--replace-nro", help="\u041d\u043e\u0432\u044b\u0439 .nro, \u043a\u043e\u0442\u043e\u0440\u044b\u0439 \u0437\u0430\u043c\u0435\u043d\u0438\u0442 \u043e\u0441\u043d\u043e\u0432\u043d\u043e\u0439 NRO \u0432\u043d\u0443\u0442\u0440\u0438 NSP")
+    p_patch.add_argument("--replace-file", action="append", nargs=2, metavar=("INTERNAL", "LOCAL"),
+                         help="\u0417\u0430\u043c\u0435\u043d\u0438\u0442\u044c/\u0434\u043e\u0431\u0430\u0432\u0438\u0442\u044c \u0444\u0430\u0439\u043b \u0432\u043d\u0443\u0442\u0440\u0438 NSP: INTERNAL LOCAL (\u043d\u0430\u043f\u0440\u0438\u043c\u0435\u0440 romfs/payload/switch/app/app.nro C:\\new.nro)")
+    p_patch.add_argument("--remove-file", action="append", metavar="INTERNAL",
+                         help="\u0423\u0434\u0430\u043b\u0438\u0442\u044c \u0444\u0430\u0439\u043b \u0432\u043d\u0443\u0442\u0440\u0438 NSP (\u043f\u0443\u0442\u044c \u043e\u0442\u043d\u043e\u0441\u0438\u0442\u0435\u043b\u044c\u043d\u043e \u043a\u043e\u0440\u043d\u044f NSP, \u043d\u0430\u043f\u0440. romfs/payload/switch/app/old.bin)")
+    p_patch.add_argument("-o", "--output", help="\u041f\u0443\u0442\u044c \u043a \u0432\u044b\u0445\u043e\u0434\u043d\u043e\u043c\u0443 .nsp (\u043f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e: \u0440\u044f\u0434\u043e\u043c/\u0432 out)")
+    p_patch.add_argument("--output-dir", help="\u041f\u0430\u043f\u043a\u0430 \u0434\u043b\u044f \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442\u0430 (\u0435\u0441\u043b\u0438 \u043d\u0435 \u0437\u0430\u0434\u0430\u043d --output)")
+    p_patch.add_argument("--keys", help="\u041f\u0443\u0442\u044c \u043a prod.keys")
+    p_patch.add_argument("--title", help="\u041d\u043e\u0432\u043e\u0435 \u043d\u0430\u0437\u0432\u0430\u043d\u0438\u0435 (\u043d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u043e)")
+    p_patch.add_argument("--publisher", help="\u041d\u043e\u0432\u044b\u0439 \u0438\u0437\u0434\u0430\u0442\u0435\u043b\u044c (\u043d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u043e)")
+    p_patch.add_argument("--version", help="\u041d\u043e\u0432\u0430\u044f \u0432\u0435\u0440\u0441\u0438\u044f (\u043d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u043e)")
+    p_patch.add_argument("--title-id", help="\u041d\u043e\u0432\u044b\u0439 Title ID (16 hex, \u043d\u0435\u043e\u0431\u044f\u0437\u0430\u0442\u0435\u043b\u044c\u043d\u043e)")
+    p_patch.add_argument("--icon", help="\u041d\u043e\u0432\u0430\u044f \u0438\u043a\u043e\u043d\u043a\u0430 (JPEG/PNG/...)")
+    lz = p_patch.add_mutually_exclusive_group()
+    lz.add_argument("--lz", action="store_true", help="\u0421\u043e\u0431\u0440\u0430\u0442\u044c \u0441\u0436\u0430\u0442\u044b\u0439 LZ4 NSP (\u043f\u043e \u0443\u043c\u043e\u043b\u0447\u0430\u043d\u0438\u044e: \u043a\u0430\u043a \u0443 \u0438\u0441\u0445\u043e\u0434\u043d\u043e\u0433\u043e)")
+    lz.add_argument("--no-lz", action="store_true", help="\u0421\u043e\u0431\u0440\u0430\u0442\u044c \u043d\u0435\u0441\u0436\u0430\u0442\u044b\u0439 NSP")
+    p_patch.add_argument("--lz-exe", help="\u041f\u0443\u0442\u044c \u043a hacbrewpacklz.exe")
+    p_patch.add_argument("--keep-temp", action="store_true", help="\u041d\u0435 \u0443\u0434\u0430\u043b\u044f\u0442\u044c \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u0443\u044e \u043f\u0430\u043f\u043a\u0443")
+    p_patch.set_defaults(func=_cmd_patch)
+
+    # update
+    p_upd = sub.add_parser("update", help="\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c/\u0441\u043a\u0430\u0447\u0430\u0442\u044c \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 nsp-nrobuilder \u0441 GitHub")
+    p_upd.add_argument("--check", action="store_true", help="\u0422\u043e\u043b\u044c\u043a\u043e \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u043d\u0430\u043b\u0438\u0447\u0438\u0435 \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f (\u043d\u0435 \u0441\u043a\u0430\u0447\u0438\u0432\u0430\u0442\u044c)")
+    p_upd.add_argument("--repo", default="VadimVF2312/nsp-nrobuilder", help="GitHub-\u0440\u0435\u043f\u043e\u0437\u0438\u0442\u043e\u0440\u0438\u0439 (owner/name)")
+    p_upd.set_defaults(func=_cmd_update)
+
     # mtp
-    p_mtp = sub.add_parser("mtp", help="Передача на Switch через MTP-режим DBI")
+    p_mtp = sub.add_parser("mtp", help="\u041f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u043d\u0430 Switch \u0447\u0435\u0440\u0435\u0437 MTP-\u0440\u0435\u0436\u0438\u043c DBI")
     mtp_sub = p_mtp.add_subparsers(dest="mtp_cmd")
     p_list = mtp_sub.add_parser("list", help="Показать MTP-устройства и хранилища DBI")
     p_list.set_defaults(func=_cmd_mtp)
