@@ -419,8 +419,21 @@ void loadNro(void)
     int nro_src = overlay_read_nro(g_nextNroPath, nrobuf, g_heapSize, &loaded_size);
     overlay_logf("loadNro: read_nro src=%d loaded=0x%zx heap=0x%zx path='%s'",
                  nro_src, loaded_size, g_heapSize, g_nextNroPath);
-    if (nro_src < 0)
-        diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 3));
+    if (nro_src < 0) {
+        /* Patch NSPs may have already applied payload files to SD in overlay_init().
+         * If the target NRO is not present (e.g. embed game where NRO lives only in
+         * the original game's NSP), fall back to hbmenu instead of aborting. */
+        overlay_logf("loadNro: target not found, falling back to %s", DEFAULT_NRO);
+        memset(g_nextNroPath, 0, sizeof(g_nextNroPath));
+        memcpy(g_nextNroPath, DEFAULT_NRO, sizeof(DEFAULT_NRO));
+        memcpy(g_argv, DEFAULT_NRO, sizeof(DEFAULT_NRO));
+        g_argv[sizeof(DEFAULT_NRO) - 1] = '\0';
+        overlay_set_default_cwd(g_nextNroPath);
+        nro_src = overlay_read_nro(g_nextNroPath, nrobuf, g_heapSize, &loaded_size);
+        overlay_logf("loadNro: fallback read_nro src=%d loaded=0x%zx path='%s'", nro_src, loaded_size, g_nextNroPath);
+        if (nro_src < 0)
+            diagAbortWithResult(MAKERESULT(Module_HomebrewLoader, 3));
+    }
 
     // Reset NRO path to load hbmenu by default next time.
     g_nextNroPath[0] = '\0';

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import tempfile
@@ -18,10 +19,12 @@ from .util import (
     LogFn,
     ProgressFn,
     human_size,
+    is_junk_name,
     noop_log,
     noop_progress,
     run_command,
     safe_filename,
+    validate_rel_path,
 )
 
 TID_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -108,6 +111,404 @@ def _validate_metadata(title: str, publisher: str, version: str) -> None:
 def _make_output_dir_name(title: str, tid: str) -> str:
     return safe_filename(f"{title} [{tid.upper()}]", 120)
 
+
+def _normalize_patch_target(value: str) -> str:
+    """Normalize target path under sdmc:/switch/.
+
+    Accepts forms like "clx", "switch/clx", "/switch/clx", "sdmc:/switch/clx".
+    Returns relative path under switch/ (e.g. "clx" or "clx/subdir").
+    """
+    raw = (value or "").strip().replace("\\", "/")
+    while raw.startswith("/"):
+        raw = raw[1:]
+    low = raw.lower()
+    if low.startswith("sdmc:/"):
+        raw = raw[6:]
+        low = raw.lower()
+    if low.startswith("switch/"):
+        raw = raw[7:]
+    raw = raw.strip("/")
+    if not raw:
+        raise ToolError("Укажите папку игры в switch/ (например: clx).")
+    parts = [p for p in raw.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ToolError("Некорректный путь папки игры.")
+    cleaned = "/".join(validate_rel_path(p) for p in parts)
+    return cleaned
+
+
+def _collect_patch_files(items: list[tuple[Path, str]]) -> list[tuple[Path, str]]:
+    """Expand (local_path, target_rel) items into file list.
+
+    target_rel is relative to the target switch folder.
+    If local_path is a directory, its contents are copied preserving structure
+    under target_rel.
+    """
+    out: list[tuple[Path, str]] = []
+    for local, rel in items:
+        local = Path(local)
+        rel = (rel or "").replace("\\", "/").strip().strip("/")
+        if local.is_file():
+            name = local.name
+            target = validate_rel_path(rel) if rel else validate_rel_path(name)
+            out.append((local, target))
+        elif local.is_dir():
+            base_rel = rel.strip("/")
+            for cur, dirnames, filenames in os.walk(local):
+                dirnames[:] = [d for d in sorted(dirnames) if not is_junk_name(d) and not (Path(cur) / d).is_symlink()]
+                for fn in sorted(filenames):
+                    if is_junk_name(fn):
+                        continue
+                    fp = Path(cur) / fn
+                    if not fp.is_file() or fp.is_symlink():
+                        continue
+                    inner = fp.relative_to(local).as_posix()
+                    target = f"{base_rel}/{inner}" if base_rel else inner
+                    out.append((fp, validate_rel_path(target)))
+        else:
+            raise ToolError(f"Файл/папка не найден: {local}")
+    if not out:
+        raise ToolError("Не выбрано ни одного файла для патча.")
+    # de-duplicate by target path (last wins)
+    seen: dict[str, Path] = {}
+    order: list[str] = []
+    for local, target in out:
+        if target not in seen:
+            order.append(target)
+        seen[target] = local
+    return [(seen[t], t) for t in order]
+
+
+@dataclass
+class PatchPackOptions:
+    target_switch_dir: str          # folder under sdmc:/switch/, e.g. "clx"
+    files: list[tuple[Path, str]]   # (local source file/dir, relative target path inside target_switch_dir; '' means auto)
+    output_dir: Path = DEFAULT_OUT_DIR
+    title: str | None = None
+    publisher: str | None = None
+    version: str | None = None
+    title_id: str | None = None
+    icon_path: Path | None = None
+    keys_path: Path | None = None
+    next_nro: str | None = None     # sdmc:/switch/... NRO to launch; default guessed from target
+    compress_lz: bool = True
+    lz_exe: Path | None = None
+    keep_plain: bool = False
+    keep_temp: bool = False
+    apply_mode: str = "overlay"     # "overlay" (romfs-first, default) or "sd_copy" (copy to SD on launch)
+
+
+@dataclass
+class PatchPackResult:
+    nsp_path: Path
+    lz_nsp_path: Path | None
+    plain_nsp_path: Path | None
+    out_dir: Path
+    title: str
+    title_id: str
+    version: str
+    target_switch_dir: str
+    file_count: int
+    total_bytes: int
+    nsp_size: int
+    lz_size: int | None
+    logs: list[str]
+
+
+def _default_patch_title_id(target_switch_dir: str, title: str) -> str:
+    seed = f"patch|{target_switch_dir}|{title}".encode("utf-8", errors="ignore")
+    h = hashlib.sha256(seed).hexdigest()
+    # Use 01 prefix with distinct suffix to avoid colliding with normal game IDs.
+    tid = "01" + h[:11] + "f00"
+    return normalize_title_id(tid)
+
+
+def build_patch_pack_nsp(
+    opts: PatchPackOptions,
+    log: LogFn | None = None,
+    progress: ProgressFn | None = None,
+) -> PatchPackResult:
+    """Build a small patch NSP containing only selected replacement files.
+
+    Modes:
+    - overlay (default): writes overlayFirst marker; loader prefers payload files from RomFS
+      over SD when this patch title is launched (RomFS overlay).
+    - sd_copy: writes patchApply marker; loader copies payload files to SD (overwriting)
+      when this patch title is launched, then launches next_nro.
+    """
+    log_fn = log or noop_log
+    prog_fn = progress or noop_progress
+    logs: list[str] = []
+
+    def say(msg: str) -> None:
+        logs.append(msg)
+        log_fn(msg)
+
+    for pth, what in ((LOADER_NSO, "загрузчик assets/exefs/main"), (LOADER_NPDM, "шаблон assets/exefs/main.npdm")):
+        if not pth.is_file():
+            raise ToolError(f"Отсутствует {what}: {pth}\nПереустановите инструмент или соберите loader/ заново.")
+    if not HACBREWPACK.is_file():
+        raise ToolError(f"Отсутствует hacbrewpack.exe: {HACBREWPACK}")
+
+    target = _normalize_patch_target(opts.target_switch_dir)
+    say(f"Папка игры на SD: sdmc:/switch/{target}")
+
+    files = _collect_patch_files(opts.files)
+    total_bytes = sum(fp.stat().st_size for fp, _ in files)
+    say(f"Файлов в патче: {len(files)} ({human_size(total_bytes)})")
+    for fp, rel in files[:30]:
+        say(f"  + {rel} <= {fp.name}")
+    if len(files) > 30:
+        say(f"  ... и ещё {len(files) - 30} файл(ов)")
+
+    keys: Keys = load_keys(opts.keys_path)
+    say(f"Ключи: {keys.path}")
+
+    title = (opts.title or "").strip() or f"{Path(target).name} Patch"
+    publisher = (opts.publisher or "").strip() or "nsp-nrobuilder"
+    version = (opts.version or "").strip() or "1.0.0"
+    _validate_metadata(title, publisher, version)
+
+    if opts.title_id and opts.title_id.strip():
+        tid_hex = normalize_title_id(opts.title_id)
+    else:
+        tid_hex = _default_patch_title_id(target, title)
+    say(f"Название: {title}")
+    say(f"Издатель: {publisher}")
+    say(f"Версия: {version}")
+    say(f"Title ID: {tid_hex.upper()}")
+
+    next_nro = (opts.next_nro or "").strip()
+    if not next_nro:
+        # Best default for patching an installed game: relaunch that game's main NRO.
+        # Forwarder/embed builds use sdmc:/switch/<target>/<main>.nro; if only a folder is
+        # known we fall back to hbmenu.
+        next_nro = f"sdmc:/switch/{target}/{Path(target).name}.nro"
+    if not next_nro.lower().startswith("sdmc:/"):
+        nr = next_nro.replace("\\", "/").lstrip("/")
+        if nr.lower().startswith("switch/"):
+            next_nro = "sdmc:/" + nr
+        else:
+            next_nro = "sdmc:/switch/" + nr
+    say(f"После применения/в RomFS-патче запустится: {next_nro}")
+
+    nacp_bytes = nacp_mod.make_default_nacp(title, publisher, version, tid_hex)
+    icon_path = Path(opts.icon_path).expanduser() if opts.icon_path else None
+    icon_bytes = make_icon(icon_path, None, title)
+    npdm_bytes = patch_npdm(LOADER_NPDM.read_bytes(), tid_hex)
+
+    tmp_parent = Path(tempfile.mkdtemp(prefix="nsp-nrobuilder_patchpack_"))
+    work = tmp_parent / "build"
+    exefs_dir = work / "exefs"
+    control_dir = work / "control"
+    romfs_dir = work / "romfs"
+    nsp_tmp_dir = work / "_nsp_out"
+    exefs_dir.mkdir(parents=True)
+    control_dir.mkdir(parents=True)
+    romfs_dir.mkdir(parents=True)
+    nsp_tmp_dir.mkdir(parents=True)
+
+    try:
+        (exefs_dir / "main").write_bytes(LOADER_NSO.read_bytes())
+        (exefs_dir / "main.npdm").write_bytes(npdm_bytes)
+        (control_dir / "control.nacp").write_bytes(nacp_bytes)
+        (control_dir / "icon_AmericanEnglish.dat").write_bytes(icon_bytes)
+
+        apply_mode = (opts.apply_mode or "overlay").strip().lower()
+        if apply_mode not in ("overlay", "sd_copy"):
+            raise ToolError(f"Неизвестный режим применения патча: {opts.apply_mode!r}")
+
+        if apply_mode == "sd_copy":
+            # Copy payload files to SD on launch (overwriting), then continue.
+            (romfs_dir / "patchApply").write_bytes(b"1")
+            say("Режим применения: копирование на SD с заменой (patchApply). Файлы будут записаны в sdmc:/switch/... при запуске патча.")
+        else:
+            # RomFS overlay patch: loader will prefer files from this NSP's RomFS payload
+            # over SD (overlayFirst). Only changed files need to be included.
+            (romfs_dir / "overlayFirst").write_bytes(b"1")
+            say("Режим применения: RomFS-оверлей (overlayFirst). Файлы подменяются только при запуске этого патча.")
+
+        (romfs_dir / "nextNroPath").write_bytes(next_nro.encode("utf-8"))
+        argv_path = f'"{next_nro}"' if (" " in next_nro or "\t" in next_nro) else next_nro
+        (romfs_dir / "nextArgv").write_bytes(argv_path.encode("utf-8"))
+
+        payload_root = romfs_dir / "payload" / "switch" / target
+        payload_root.mkdir(parents=True, exist_ok=True)
+        say("Копирование файлов патча в RomFS...")
+        prog_fn(0.05, "Подготовка файлов патча...")
+        for i, (src, rel) in enumerate(files, start=1):
+            dst = payload_root / Path(rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            if i % 20 == 0 or i == len(files):
+                prog_fn(0.05 + 0.45 * (i / max(1, len(files))), f"Файлы патча: {i}/{len(files)}")
+        say("Файлы патча помещены в RomFS (payload/switch/...).")
+        if apply_mode == "sd_copy":
+            say("При запуске патча эти файлы будут скопированы на SD с заменой, затем запустится целевой NRO.")
+        else:
+            say("При запуске патча эти файлы будут подменяться из RomFS (overlayFirst), остальные файлы будут читаться с SD.")
+            say("Важно: это RomFS-патч (запускать его). Он не заменяет уже установленный NSP-файл на SD.")
+
+        keys_dat = write_hacbrewpack_keys(keys, tmp_parent / "keys.dat")
+
+        say("Запуск hacbrewpack...")
+        prog_fn(0.55, "Сборка NSP (hacbrewpack)...")
+        proc = run_command(
+            [
+                HACBREWPACK,
+                "--titleid", tid_hex,
+                "--nspdir", nsp_tmp_dir,
+                "--nologo",
+                "--keygeneration", "1",
+                "-k", keys_dat,
+            ],
+            cwd=work,
+        )
+        if proc.returncode != 0:
+            out_tail = "\n".join((proc.stdout or "").strip().splitlines()[-15:])
+            raise ToolError(
+                "hacbrewpack завершился с ошибкой (код "
+                f"{proc.returncode}).\nПроверьте правильность prod.keys (header_key и "
+                f"key_area_key_application_00).\n\nВывод hacbrewpack:\n{out_tail}"
+            )
+        built = nsp_tmp_dir / f"{tid_hex}.nsp"
+        if not built.is_file() or built.stat().st_size == 0:
+            raise ToolError("hacbrewpack отработал, но файл NSP не появился. Проверьте ключи prod.keys и свободное место на диске.")
+        prog_fn(0.7, "NSP собран")
+
+        out_dir = Path(opts.output_dir).expanduser().resolve()
+        folder_name = _make_output_dir_name(title, tid_hex)
+        dest_dir = out_dir / folder_name
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for old_nsp in dest_dir.glob("*.nsp"):
+            if old_nsp.is_file():
+                try:
+                    old_nsp.unlink()
+                except OSError:
+                    pass
+        nsp_dest = dest_dir / f"{folder_name}.nsp"
+        if nsp_dest.exists():
+            nsp_dest.unlink()
+        shutil.move(str(built), str(nsp_dest))
+        nsp_size = nsp_dest.stat().st_size
+        say(f"NSP собран: {nsp_dest} ({human_size(nsp_size)})")
+
+        lz_result_path: Path | None = None
+        lz_size: int | None = None
+        plain_nsp_path: Path | None = nsp_dest
+        if opts.compress_lz:
+            lz_exe = find_lz_exe(opts.lz_exe)
+            if lz_exe is None:
+                say("HacBrewPackLZ не найден — сжатие пропущено, оставлен обычный NSP.")
+            else:
+                from .lz import compress_with_lz
+                say(f"Сжатие HacBrewPackLZ: {lz_exe}")
+                prog_fn(0.9, "Сжатие NSP через HacBrewPackLZ…")
+                try:
+                    lz_result_path, lz_size = compress_with_lz(lz_exe, keys.path, nsp_dest, dest_dir, log=say)
+                except ToolError as exc:
+                    say(f"Не удалось сжать через HacBrewPackLZ: {exc}")
+                    say("Обычный (несжатый) NSP оставлен.")
+                    lz_result_path, lz_size = None, None
+                if lz_result_path is not None:
+                    if opts.keep_plain:
+                        say(f"Несжатый NSP оставлен рядом (--keep-plain): {nsp_dest}")
+                    else:
+                        try:
+                            nsp_dest.unlink()
+                            plain_nsp_path = None
+                            say("Несжатый NSP удалён — для установки используйте сжатый.")
+                        except OSError as exc:
+                            say(f"Не удалось удалить несжатый NSP ({exc}) — он оставлен рядом.")
+        else:
+            prog_fn(0.95, "Сжатие пропущено")
+
+        primary_nsp = lz_result_path if lz_result_path is not None else nsp_dest
+        primary_size = (lz_size or 0) if lz_result_path is not None else nsp_size
+
+        apply_mode = (opts.apply_mode or "overlay").strip().lower()
+        if apply_mode == "sd_copy":
+            note = [
+                f"nsp-nrobuilder — {title}",
+                f"Title ID: {tid_hex.upper()}",
+                f"Патч для: sdmc:/switch/{target}",
+                "",
+                "Это патч-NSP (только выбранные файлы). Режим: копирование на SD с заменой (patchApply).",
+                "Что делает:",
+                f"  - содержит {len(files)} файл(ов) для sdmc:/switch/{target}/...",
+                "  - при ЗАПУСКЕ этого патча загрузчик скопирует эти файлы в sdmc:/switch/" + target + "/ поверх существующих (с заменой),",
+                "    затем запустит: " + next_nro,
+                "",
+                "Как применить:",
+                "  1. Установите этот .nsp через DBI (MTP: «Run MTP responder» -> «SD Card install»).",
+                "  2. Запустите титул «" + title + "» один раз на Switch.",
+                "  3. После копирования файлов патч-титул можно удалить из Data Management (это отдельный титул).",
+                "     (если NRO не найден, откроется hbmenu — значит нужно указать правильный путь NRO при сборке патча).",
+                "",
+                "Важно:",
+                "  - Для запуска NSP, собранных hacbrewpack, нужны сигпатчи Atmosphère (sigpatches).",
+                "  - Этот режим реально перезаписывает файлы на SD-карте в папке игры.",
+                "  - Исходный установленный NSP-файл на SD при этом не перезаписывается; меняются файлы в sdmc:/switch/<папка>/.",
+            ]
+        else:
+            note = [
+                f"nsp-nrobuilder — {title}",
+                f"Title ID: {tid_hex.upper()}",
+                f"Патч для: sdmc:/switch/{target}",
+                "",
+                "Это патч-NSP (RomFS-оверлей, только выбранные файлы). Он НЕ заменяет уже установленный NSP-файл на SD.",
+                "Что делает:",
+                f"  - содержит {len(files)} файл(ов) для sdmc:/switch/{target}/...",
+                "  - при ЗАПУСКЕ этого патча загрузчик берёт эти файлы из RomFS патча (overlayFirst),",
+                "    а все остальные файлы игры читает с SD как обычно.",
+                "  - установленный оригинальный NSP на SD не перезаписывается.",
+                "",
+                "Как применить:",
+                "  1. Установите этот .nsp через DBI (MTP: «Run MTP responder» -> «SD Card install»).",
+                "  2. Запускайте титул «" + title + "» когда нужно играть с этими заменёнными файлами.",
+                "  3. Патч запустит: " + next_nro,
+                "     (если NRO не найден, откроется hbmenu — значит нужно указать правильный путь NRO при сборке патча).",
+                "",
+                "Важно:",
+                "  - Для запуска NSP, собранных hacbrewpack, нужны сигпатчи Atmosphère (sigpatches).",
+                "  - Это отдельный титул (свой Title ID). Его можно удалить из Data Management отдельно от основной игры.",
+                "  - Если нужно реально заменить файлы на SD, соберите патч в режиме «Скопировать на SD с заменой».",
+            ]
+        if lz_result_path is not None:
+            note += [
+                "",
+                f"Сжатый HacBrewPackLZ NSP (устанавливайте именно его): {lz_result_path.name}",
+                "Нужны сигпатчи и прошивка 12.0.0+.",
+            ]
+            if plain_nsp_path is not None:
+                note.append("Рядом оставлен несжатый NSP (запасной вариант).")
+        (dest_dir / "УСТАНОВКА_ПАТЧ.txt").write_text("\n".join(note) + "\n", encoding="utf-8-sig")
+
+        prog_fn(1.0, "Готово")
+        if (opts.apply_mode or "overlay").strip().lower() == "sd_copy":
+            say("Готово. Установите патч-NSP через DBI и запустите его 1 раз — файлы скопируются на SD с заменой, затем запустится игра.")
+        else:
+            say("Готово. Установите патч-NSP через DBI. Запускайте этот патч-титул — он подменит выбранные файлы через RomFS (overlayFirst) и запустит игру.")
+        return PatchPackResult(
+            nsp_path=primary_nsp,
+            lz_nsp_path=lz_result_path,
+            plain_nsp_path=plain_nsp_path,
+            out_dir=dest_dir,
+            title=title,
+            title_id=tid_hex,
+            version=version,
+            target_switch_dir=target,
+            file_count=len(files),
+            total_bytes=total_bytes,
+            nsp_size=primary_size,
+            lz_size=lz_size,
+            logs=logs,
+        )
+    finally:
+        if opts.keep_temp:
+            say(f"Временная папка сохранена: {tmp_parent}")
+        else:
+            shutil.rmtree(tmp_parent, ignore_errors=True)
 
 def _write_install_note(
     path: Path,
@@ -254,11 +655,7 @@ def build_nsp(
     )
 
     # ---- рабочая папка ----
-    tmp_parent = None
-    if opts.keep_temp:
-        tmp_parent = Path(tempfile.mkdtemp(prefix="nsp-nrobuilder_"))
-    else:
-        tmp_parent = Path(tempfile.mkdtemp(prefix="nsp-nrobuilder_"))
+    tmp_parent = Path(tempfile.mkdtemp(prefix="nsp-nrobuilder_"))
     work = tmp_parent / "build"
     exefs_dir = work / "exefs"
     control_dir = work / "control"

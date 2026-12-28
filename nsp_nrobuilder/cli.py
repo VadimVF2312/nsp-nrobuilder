@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .builder import BuildOptions, default_title_id, build_nsp
+from .builder import BuildOptions, PatchPackOptions, build_nsp, build_patch_pack_nsp, default_title_id
 from .errors import ToolError
 from .keys import find_keys_file
 from .patch import PatchOptions, patch_nsp
@@ -173,6 +173,50 @@ def _cmd_patch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_patch_pack(args: argparse.Namespace) -> int:
+    items: list[tuple[Path, str]] = []
+    for local, rel in (args.add or []):
+        items.append((Path(local), rel))
+    # Positional files are mapped to basename inside the target folder.
+    for pth in (args.files or []):
+        items.append((Path(pth), Path(pth).name))
+    if not items:
+        raise ToolError("Укажите файлы для патча: --add LOCAL REL или позиционные файлы.")
+    opts = PatchPackOptions(
+        target_switch_dir=args.target,
+        files=items,
+        output_dir=Path(args.output) if args.output else DEFAULT_OUT_DIR,
+        title=args.title,
+        publisher=args.publisher,
+        version=args.version,
+        title_id=args.title_id,
+        icon_path=Path(args.icon) if args.icon else None,
+        keys_path=Path(args.keys) if args.keys else None,
+        next_nro=args.next_nro,
+        compress_lz=not bool(args.no_lz),
+        lz_exe=Path(args.lz_exe) if args.lz_exe else None,
+        keep_plain=bool(args.keep_plain),
+        keep_temp=bool(args.keep_temp),
+        apply_mode=("sd_copy" if str(args.apply_mode).replace("-", "_") == "sd_copy" else "overlay"),
+    )
+    result = build_patch_pack_nsp(opts, log=print)
+    print()
+    print("=" * 60)
+    print("Готово! Патч-NSP собран.")
+    print(f"  Папка:     {result.out_dir}")
+    print(f"  NSP:       {result.nsp_path.name} ({human_size(result.nsp_size)})")
+    print(f"  Title ID:  {result.title_id.upper()}")
+    print(f"  Для игры:  sdmc:/switch/{result.target_switch_dir}/")
+    print(f"  Файлов:    {result.file_count} ({human_size(result.total_bytes)})")
+    print("  Установите NSP через DBI и запустите этот патч-титул.")
+    if (getattr(args, "apply_mode", "overlay") or "overlay").replace("-", "_") == "sd_copy":
+        print("  Режим sd-copy: при запуске файлы скопируются на SD (sdmc:/switch/<папка>/) с заменой.")
+    else:
+        print("  Режим overlay: при запуске файлы подменяются из RomFS (без перезаписи установленного NSP на SD).")
+    print("=" * 60)
+    return 0
+
+
 def _cmd_mtp(args: argparse.Namespace) -> int:
     from . import mtp
 
@@ -303,6 +347,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_patch.add_argument("--lz-exe", help="\u041f\u0443\u0442\u044c \u043a hacbrewpacklz.exe")
     p_patch.add_argument("--keep-temp", action="store_true", help="\u041d\u0435 \u0443\u0434\u0430\u043b\u044f\u0442\u044c \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u0443\u044e \u043f\u0430\u043f\u043a\u0443")
     p_patch.set_defaults(func=_cmd_patch)
+
+    # patch-pack (create update NSP with only selected files)
+    p_pp = sub.add_parser("patch-pack", help="Собрать патч-NSP: только выбранные файлы, которые нужно заменить в sdmc:/switch/<папка_игры>")
+    p_pp.add_argument("--target", required=True, help="Папка игры на SD внутри switch/ (например: clx или switch/clx)")
+    p_pp.add_argument("--add", action="append", nargs=2, metavar=("LOCAL", "REL"), help="Добавить файл/папку и путь назначения внутри папки игры. Пример: --add C:\\build\\game.nro game.nro")
+    p_pp.add_argument("files", nargs="*", help="Доп. локальные файлы (будут положены в корень папки игры по имени файла)")
+    p_pp.add_argument("-o", "--output", help=f"Папка вывода (по умолчанию {DEFAULT_OUT_DIR})")
+    p_pp.add_argument("--title", help="Название патч-титула")
+    p_pp.add_argument("--publisher", help="Издатель")
+    p_pp.add_argument("--version", help="Версия")
+    p_pp.add_argument("--title-id", help="Title ID (16 hex)")
+    p_pp.add_argument("--icon", help="Иконка (JPEG/PNG/...)")
+    p_pp.add_argument("--keys", help="Путь к prod.keys")
+    p_pp.add_argument("--next-nro", help="NRO, который запустится с этим патчем (по умолчанию sdmc:/switch/<target>/<target>.nro; укажите точный путь при необходимости)")
+    p_pp.add_argument("--apply-mode", choices=["overlay", "sd-copy"], default="overlay", help="Режим применения: overlay = подмена файлов из RomFS при запуске патча (по умолчанию); sd-copy = скопировать файлы на SD с заменой при запуске патча")
+    p_pp.add_argument("--no-lz", action="store_true", help="Не сжимать (по умолчанию сжимается LZ4)")
+    p_pp.add_argument("--lz-exe", help="Путь к hacbrewpacklz.exe")
+    p_pp.add_argument("--keep-plain", action="store_true", help="Оставить несжатый NSP рядом")
+    p_pp.add_argument("--keep-temp", action="store_true", help="Не удалять временную папку")
+    p_pp.set_defaults(func=_cmd_patch_pack)
 
     # update
     p_upd = sub.add_parser("update", help="\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c/\u0441\u043a\u0430\u0447\u0430\u0442\u044c \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 nsp-nrobuilder \u0441 GitHub")

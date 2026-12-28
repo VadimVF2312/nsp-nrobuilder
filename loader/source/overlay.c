@@ -63,6 +63,7 @@ typedef struct {
 } ovl_romfs_t;
 
 static ovl_romfs_t g_romfs;
+static bool g_romfs_first = false; /* patch NSP: prefer RomFS payload over SD */
 
 typedef enum {
     OVL_NONE = 0,
@@ -671,6 +672,169 @@ bool overlay_is_embed(void) {
     return g_romfs.has_payload;
 }
 
+static int ovl_ensure_parent_dirs(const char *vpath);
+
+static int ovl_apply_patch_file(const char *vpath, const romfs_entry_t *rf) {
+    int err = ovl_ensure_parent_dirs(vpath);
+    if (err != 0)
+        return err;
+
+    /* Always overwrite target file on SD. */
+    FsDirEntryType t;
+    Result rc = sd_get_type(vpath, &t);
+    if (R_SUCCEEDED(rc)) {
+        if (t == FsDirEntryType_Dir) {
+            /* Should not happen for file path; leave as error. */
+            return -EISDIR;
+        }
+        rc = sd_delete_file(vpath);
+        if (R_FAILED(rc))
+            return -ovl_errno(rc);
+    }
+
+    rc = sd_create_file(vpath);
+    if (R_FAILED(rc) && R_VALUE(rc) != 0x402)
+        return -ovl_errno(rc);
+
+    FsFile out;
+    rc = sd_open_file(vpath, FsOpenMode_Write | FsOpenMode_Append, &out);
+    if (R_FAILED(rc)) {
+        (void)sd_delete_file(vpath);
+        return -ovl_errno(rc);
+    }
+
+    u8 buf[0x1000];
+    u64 pos = 0;
+    while (pos < rf->data_size) {
+        size_t chunk = (rf->data_size - pos) > sizeof(buf)
+                           ? sizeof(buf)
+                           : (size_t)(rf->data_size - pos);
+        Result rr = romfs_read_storage(rf->data_off + pos, buf, chunk);
+        if (R_FAILED(rr)) {
+            sd_file_close(&out);
+            (void)sd_delete_file(vpath);
+            return -EIO;
+        }
+        Result wr = sd_file_write(&out, (s64)pos, buf, chunk);
+        if (R_FAILED(wr)) {
+            sd_file_close(&out);
+            (void)sd_delete_file(vpath);
+            return -ovl_errno(wr);
+        }
+        pos += chunk;
+    }
+    sd_file_close(&out);
+    overlay_logf("patch: wrote '%s' (%llu bytes)", vpath, (unsigned long long)rf->data_size);
+    return 0;
+}
+
+static int ovl_apply_patch_dir(u32 dir_off, const char *vpath);
+
+static int ovl_apply_patch_dir(u32 dir_off, const char *vpath) {
+    const romfs_dir *dir = romfs_dir_ptr(dir_off);
+    if (!dir)
+        return -EIO;
+
+    /* Ensure directory exists on SD (root already exists as /). */
+    if (!(vpath[0] == '/' && vpath[1] == '\0')) {
+        FsDirEntryType t;
+        Result rc = sd_get_type(vpath, &t);
+        if (R_SUCCEEDED(rc)) {
+            if (t != FsDirEntryType_Dir)
+                return -ENOTDIR;
+        } else {
+            /* create */
+            int err = ovl_ensure_parent_dirs(vpath);
+            if (err != 0)
+                return err;
+            rc = sd_create_dir(vpath);
+            if (R_FAILED(rc) && R_VALUE(rc) != 0x402)
+                return -ovl_errno(rc);
+        }
+    }
+
+    /* Files */
+    u32 guard = g_romfs.file_table_size / 4u + 8u;
+    u32 off = dir->childFile;
+    while (off != ROMFS_NONE && guard-- > 0) {
+        const romfs_file *f = romfs_file_ptr(off);
+        if (!f)
+            break;
+        char child[OVL_PATH_MAX];
+        size_t base = strlen(vpath);
+        size_t name_len = (size_t)f->nameLen;
+        bool need_slash = !(base == 1 && vpath[0] == '/');
+        if (base + (need_slash ? 1 : 0) + name_len + 1 >= sizeof(child))
+            return -ENAMETOOLONG;
+        memcpy(child, vpath, base);
+        size_t pos = base;
+        if (need_slash)
+            child[pos++] = '/';
+        memcpy(child + pos, f->name, name_len);
+        pos += name_len;
+        child[pos] = '\0';
+
+        romfs_entry_t rf;
+        memset(&rf, 0, sizeof(rf));
+        rf.file_off = off;
+        rf.data_off = g_romfs.hdr.fileDataOff + f->dataOff;
+        rf.data_size = f->dataSize;
+        int err = ovl_apply_patch_file(child, &rf);
+        if (err != 0) {
+            overlay_logf("patch: FAILED file '%s' err=%d", child, err);
+            return err;
+        }
+        off = f->sibling;
+    }
+
+    /* Dirs */
+    guard = g_romfs.dir_table_size / 4u + 8u;
+    off = dir->childDir;
+    while (off != ROMFS_NONE && guard-- > 0) {
+        const romfs_dir *d = romfs_dir_ptr(off);
+        if (!d)
+            break;
+        char child[OVL_PATH_MAX];
+        size_t base = strlen(vpath);
+        size_t name_len = (size_t)d->nameLen;
+        bool need_slash = !(base == 1 && vpath[0] == '/');
+        if (base + (need_slash ? 1 : 0) + name_len + 1 >= sizeof(child))
+            return -ENAMETOOLONG;
+        memcpy(child, vpath, base);
+        size_t pos = base;
+        if (need_slash)
+            child[pos++] = '/';
+        memcpy(child + pos, d->name, name_len);
+        pos += name_len;
+        child[pos] = '\0';
+
+        int err = ovl_apply_patch_dir(off, child);
+        if (err != 0)
+            return err;
+        off = d->sibling;
+    }
+    return 0;
+}
+
+/* If romfs:/patchApply exists, copy all files from romfs:/payload to SD,
+ * overwriting existing files. This allows a small "patch NSP" to update
+ * files of an already-installed game on the SD card. */
+bool overlay_apply_patch_payload(void) {
+    if (!g_romfs.has_payload || !g_romfs.tables_loaded)
+        return false;
+    u32 marker = 0;
+    if (!romfs_find_child(0, "patchApply", 10, false, &marker))
+        return false;
+    overlay_logf("patch: patchApply marker found, applying payload to SD...");
+    int err = ovl_apply_patch_dir(g_romfs.payload_off, "/");
+    if (err != 0) {
+        overlay_logf("patch: apply FAILED err=%d", err);
+        return false;
+    }
+    overlay_logf("patch: apply complete");
+    return true;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Init / NRO loading helpers                                                */
 /* ------------------------------------------------------------------------- */
@@ -709,6 +873,21 @@ bool overlay_init(void) {
         overlay_logf("overlay_init: romfs ok=%d tables=%d payload=%d dir=%lu file=%lu",
                      ok ? 1 : 0, g_romfs.tables_loaded ? 1 : 0, g_romfs.has_payload ? 1 : 0,
                      (unsigned long)g_romfs.dir_table_size, (unsigned long)g_romfs.file_table_size);
+        /* Patch NSPs can include /overlayFirst to prefer RomFS payload over SD.
+         * Default remains SD-first for normal embed builds. */
+        if (g_romfs.tables_loaded) {
+            u32 marker_off = 0;
+            if (romfs_find_child(0, "overlayFirst", 12, false, &marker_off)) {
+                g_romfs_first = true;
+                overlay_logf("overlay_init: overlayFirst marker -> romfs-first");
+            }
+        }
+
+        /* Patch NSP mode: copy payload files to SD, overwriting old versions.
+         * This is used for small "update/patch" NSPs that carry only changed files. */
+        if (g_romfs.has_payload && g_romfs.tables_loaded && g_sd_ok) {
+            overlay_apply_patch_payload();
+        }
     } else {
         overlay_logf("overlay_init: storage open FAILED rc=0x%lx", (unsigned long)(u32)rc);
     }
@@ -1450,15 +1629,30 @@ static int ovl_open_impl(struct _reent *r, void *fileStruct, const char *path, i
     }
 
     if (acc == O_RDONLY) {
+        /* Patch NSPs can request RomFS-first priority so updated payload files
+         * override stale copies that may already exist on SD. Default remains
+         * SD-first for normal embed/forwarder builds. */
+        if (g_romfs_first && rk == OVL_FILE) {
+            f->source = 1;
+            f->flags = (u32)(flags & (O_ACCMODE | O_APPEND | O_SYNC));
+            f->offset = 0;
+            f->rom_data_off = rf.data_off;
+            f->rom_size = rf.data_size;
+            return 0;
+        }
         if (sk == OVL_FILE)
             return ovl_open_sd_locked(r, f, vpath, flags);
         /* present only in RomFS */
-        f->source = 1;
-        f->flags = (u32)(flags & (O_ACCMODE | O_APPEND | O_SYNC));
-        f->offset = 0;
-        f->rom_data_off = rf.data_off;
-        f->rom_size = rf.data_size;
-        return 0;
+        if (rk == OVL_FILE) {
+            f->source = 1;
+            f->flags = (u32)(flags & (O_ACCMODE | O_APPEND | O_SYNC));
+            f->offset = 0;
+            f->rom_data_off = rf.data_off;
+            f->rom_size = rf.data_size;
+            return 0;
+        }
+        r->_errno = ENOENT;
+        return -1;
     }
 
     /* Writable open of an existing file. */
@@ -2548,6 +2742,77 @@ static void overlay_install_target_fs(u64 map_addr, const NroHeader *hdr) {
 /* NRO reading                                                               */
 /* ------------------------------------------------------------------------- */
 
+static int overlay_read_nro_from_romfs(const char *vpath, void *dst, size_t capacity, size_t *out_size) {
+    if (!g_romfs.has_payload)
+        return -1;
+    romfs_entry_t rf;
+    ovl_kind_t rk = romfs_resolve(vpath, &rf);
+    if (rk == OVL_DIR)
+        return -2;
+    if (rk != OVL_FILE)
+        return -1;
+    if (rf.data_size < sizeof(NroStart) + sizeof(NroHeader) ||
+        rf.data_size > (u64)capacity)
+        return -2;
+    u8 hbuf[sizeof(NroStart) + sizeof(NroHeader)];
+    if (R_FAILED(romfs_read_storage(rf.data_off, hbuf, sizeof(hbuf))))
+        return -2;
+    const NroHeader *h = (const NroHeader *)(hbuf + sizeof(NroStart));
+    if (h->magic != NROHEADER_MAGIC || h->size < sizeof(hbuf) ||
+        (u64)h->size > rf.data_size || (u64)h->size > (u64)capacity)
+        return -2;
+    memcpy(dst, hbuf, sizeof(hbuf));
+    if (h->size > sizeof(hbuf)) {
+        if (R_FAILED(romfs_read_storage(rf.data_off + sizeof(hbuf),
+                                        (u8 *)dst + sizeof(hbuf),
+                                        (size_t)h->size - sizeof(hbuf))))
+            return -2;
+    }
+    *out_size = (size_t)h->size;
+    return 1;
+}
+
+static int overlay_read_nro_from_sd(const char *vpath, void *dst, size_t capacity, size_t *out_size) {
+    FsDirEntryType t;
+    Result sdrc = sd_get_type(vpath, &t);
+    if (R_FAILED(sdrc) || t != FsDirEntryType_File)
+        return (R_SUCCEEDED(sdrc) && t == FsDirEntryType_Dir) ? -2 : -1;
+    FsFile fd;
+    Result rc = sd_open_file(vpath, FsOpenMode_Read, &fd);
+    if (R_FAILED(rc))
+        return -2;
+    s64 fsize = 0;
+    rc = sd_file_get_size(&fd, &fsize);
+    if (R_FAILED(rc) || fsize < (s64)(sizeof(NroStart) + sizeof(NroHeader))) {
+        sd_file_close(&fd);
+        return -2;
+    }
+    u8 hbuf[sizeof(NroStart) + sizeof(NroHeader)];
+    rc = file_read_full(&fd, 0, hbuf, sizeof(hbuf));
+    if (R_FAILED(rc)) {
+        sd_file_close(&fd);
+        return -2;
+    }
+    const NroHeader *h = (const NroHeader *)(hbuf + sizeof(NroStart));
+    if (h->magic != NROHEADER_MAGIC || h->size < sizeof(hbuf) ||
+        (u64)h->size > (u64)capacity || (s64)h->size > fsize) {
+        sd_file_close(&fd);
+        return -2;
+    }
+    memcpy(dst, hbuf, sizeof(hbuf));
+    if (h->size > sizeof(hbuf)) {
+        rc = file_read_full(&fd, (s64)sizeof(hbuf), (u8 *)dst + sizeof(hbuf),
+                            (size_t)h->size - sizeof(hbuf));
+        if (R_FAILED(rc)) {
+            sd_file_close(&fd);
+            return -2;
+        }
+    }
+    sd_file_close(&fd);
+    *out_size = (size_t)h->size;
+    return 0;
+}
+
 int overlay_read_nro(const char *virtual_path, void *dst, size_t capacity, size_t *out_size) {
     char vpath[OVL_PATH_MAX];
     if (ovl_normalize(virtual_path, vpath) != 0)
@@ -2556,73 +2821,20 @@ int overlay_read_nro(const char *virtual_path, void *dst, size_t capacity, size_
         return -2;
     *out_size = 0;
 
-    FsDirEntryType t;
-    Result sdrc = sd_get_type(vpath, &t);
-    if (R_SUCCEEDED(sdrc) && t == FsDirEntryType_File) {
-        FsFile fd;
-        Result rc = sd_open_file(vpath, FsOpenMode_Read, &fd);
-        if (R_FAILED(rc))
+    /* In romfs-first mode (patch NSPs), prefer payload over SD. */
+    if (g_romfs_first) {
+        int rr = overlay_read_nro_from_romfs(vpath, dst, capacity, out_size);
+        if (rr >= 0)
+            return rr;
+        if (rr == -2)
             return -2;
-        s64 fsize = 0;
-        rc = sd_file_get_size(&fd, &fsize);
-        if (R_FAILED(rc) || fsize < (s64)(sizeof(NroStart) + sizeof(NroHeader))) {
-            sd_file_close(&fd);
-            return -2;
-        }
-        u8 hbuf[sizeof(NroStart) + sizeof(NroHeader)];
-        rc = file_read_full(&fd, 0, hbuf, sizeof(hbuf));
-        if (R_FAILED(rc)) {
-            sd_file_close(&fd);
-            return -2;
-        }
-        const NroHeader *h = (const NroHeader *)(hbuf + sizeof(NroStart));
-        if (h->magic != NROHEADER_MAGIC || h->size < sizeof(hbuf) ||
-            (u64)h->size > (u64)capacity || (s64)h->size > fsize) {
-            sd_file_close(&fd);
-            return -2;
-        }
-        memcpy(dst, hbuf, sizeof(hbuf));
-        if (h->size > sizeof(hbuf)) {
-            rc = file_read_full(&fd, (s64)sizeof(hbuf), (u8 *)dst + sizeof(hbuf),
-                                (size_t)h->size - sizeof(hbuf));
-            if (R_FAILED(rc)) {
-                sd_file_close(&fd);
-                return -2;
-            }
-        }
-        sd_file_close(&fd);
-        *out_size = (size_t)h->size;
-        return 0;
+        return overlay_read_nro_from_sd(vpath, dst, capacity, out_size);
     }
 
-    if (g_romfs.has_payload) {
-        romfs_entry_t rf;
-        ovl_kind_t rk = romfs_resolve(vpath, &rf);
-        if (rk == OVL_FILE) {
-            if (rf.data_size < sizeof(NroStart) + sizeof(NroHeader) ||
-                rf.data_size > (u64)capacity)
-                return -2;
-            u8 hbuf[sizeof(NroStart) + sizeof(NroHeader)];
-            if (R_FAILED(romfs_read_storage(rf.data_off, hbuf, sizeof(hbuf))))
-                return -2;
-            const NroHeader *h = (const NroHeader *)(hbuf + sizeof(NroStart));
-            if (h->magic != NROHEADER_MAGIC || h->size < sizeof(hbuf) ||
-                (u64)h->size > rf.data_size || (u64)h->size > (u64)capacity)
-                return -2;
-            memcpy(dst, hbuf, sizeof(hbuf));
-            if (h->size > sizeof(hbuf)) {
-                if (R_FAILED(romfs_read_storage(rf.data_off + sizeof(hbuf),
-                                                (u8 *)dst + sizeof(hbuf),
-                                                (size_t)h->size - sizeof(hbuf))))
-                    return -2;
-            }
-            *out_size = (size_t)h->size;
-            return 1;
-        }
-        if (rk == OVL_DIR)
-            return -2;
-    }
-    if (R_SUCCEEDED(sdrc))
+    int sr = overlay_read_nro_from_sd(vpath, dst, capacity, out_size);
+    if (sr >= 0)
+        return sr;
+    if (sr == -2)
         return -2;
-    return -1;
+    return overlay_read_nro_from_romfs(vpath, dst, capacity, out_size);
 }

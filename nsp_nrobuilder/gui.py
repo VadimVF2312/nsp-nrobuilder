@@ -18,7 +18,7 @@ from PIL import Image, ImageTk
 
 from . import __version__
 from . import mtp as mtp_mod
-from .builder import BuildOptions, BuildResult, build_nsp, default_title_id
+from .builder import BuildOptions, BuildResult, PatchPackOptions, PatchPackResult, build_nsp, build_patch_pack_nsp, default_title_id
 from .errors import ToolError
 from .icon import normalize_icon_bytes, normalize_icon_file, placeholder_icon
 from .keys import find_keys_file
@@ -131,7 +131,7 @@ class MainWindow(tk.Tk):
         outer = ttk.Frame(self, padding=(8, 6))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(4, weight=1)
+        outer.rowconfigure(5, weight=1)
 
         # --- 1. Источник ---
         src = ttk.LabelFrame(outer, text="1. Порт (источник)", padding=6)
@@ -244,9 +244,22 @@ class MainWindow(tk.Tk):
         ttk.Entry(out_frame, textvariable=self.var_output).grid(row=0, column=1, sticky="ew", padx=(4, 4))
         ttk.Button(out_frame, text="Обзор…", command=self._browse_output).grid(row=0, column=2)
 
+        # --- 4. Патч для уже установленной игры ---
+        patch_sec = ttk.LabelFrame(outer, text="4. Патч (для уже установленной/перекинутой игры)", padding=6)
+        patch_sec.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        patch_sec.columnconfigure(1, weight=1)
+        ttk.Label(
+            patch_sec,
+            text="??????? ????????? ????-NSP ?????? ? ?????????? ???????: RomFS-??????? (??????? ??? ??????? ?????) ??? ??????????? ?? SD ? ???????.",
+            foreground=MUTED,
+            wraplength=860,
+            justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Button(patch_sec, text="Открыть раздел «Патч»...", command=self._open_patch_pack_dialog).grid(row=1, column=0, sticky="w", pady=(4, 0))
+
         # --- журнал (растягивается) ---
         log_frame = ttk.LabelFrame(outer, text="Журнал", padding=3)
-        log_frame.grid(row=4, column=0, sticky="nsew", pady=(6, 0))
+        log_frame.grid(row=5, column=0, sticky="nsew", pady=(6, 0))
         log_frame.columnconfigure(0, weight=1)
         log_frame.rowconfigure(0, weight=1)
         self.txt_log = ScrolledText(log_frame, height=5, state="disabled", wrap="word", font=("Consolas", 9))
@@ -254,7 +267,7 @@ class MainWindow(tk.Tk):
 
         # --- кнопки ---
         btns = ttk.Frame(outer)
-        btns.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        btns.grid(row=6, column=0, sticky="ew", pady=(6, 0))
         btns.columnconfigure(2, weight=1)
         self.btn_build = ttk.Button(btns, text="Собрать NSP", command=self._on_build)
         self.btn_build.grid(row=0, column=0, ipadx=8)
@@ -264,11 +277,13 @@ class MainWindow(tk.Tk):
         self.btn_mtp.grid(row=0, column=3, padx=(6, 0))
         self.btn_patch = ttk.Button(btns, text="Изменить NSP...", command=self._open_patch_dialog)
         self.btn_patch.grid(row=0, column=4, padx=(6, 0))
+        self.btn_patch_pack = ttk.Button(btns, text="Патч...", command=self._open_patch_pack_dialog)
+        self.btn_patch_pack.grid(row=0, column=5, padx=(6, 0))
         self.btn_update = ttk.Button(btns, text="Обновление...", command=self._open_update_dialog)
-        self.btn_update.grid(row=0, column=5, padx=(6, 0))
+        self.btn_update.grid(row=0, column=6, padx=(6, 0))
 
         prog_row = ttk.Frame(outer)
-        prog_row.grid(row=6, column=0, sticky="ew", pady=(5, 0))
+        prog_row.grid(row=7, column=0, sticky="ew", pady=(5, 0))
         prog_row.columnconfigure(0, weight=1)
         self.progress = ttk.Progressbar(prog_row, variable=self.var_progress, maximum=1.0)
         self.progress.grid(row=0, column=0, sticky="ew")
@@ -719,6 +734,11 @@ class MainWindow(tk.Tk):
         initial_nsp = self.result.nsp_path if self.result else None
         keys = self.var_keys.get().strip() or None
         PatchDialog(self, initial_nsp=initial_nsp, keys_path=keys)
+
+    def _open_patch_pack_dialog(self) -> None:
+        keys = self.var_keys.get().strip() or None
+        default_target = (self.port.port_name or "").strip() if self.port else ""
+        PatchPackDialog(self, keys_path=keys, default_target=default_target)
 
     def _open_update_dialog(self) -> None:
         UpdateDialog(self)
@@ -1688,6 +1708,400 @@ class UpdateDialog(tk.Toplevel):
     def _on_close(self) -> None:
         if self._busy:
             if not messagebox.askyesno("\u041e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435", "\u0418\u0434\u0451\u0442 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u044f. \u0417\u0430\u043a\u0440\u044b\u0442\u044c \u043e\u043a\u043d\u043e?", parent=self):
+                return
+        self._closing = True
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Диалог "Патч" — собрать NSP только с файлами-заменами для уже установленной игры
+# ---------------------------------------------------------------------------
+
+class PatchPackDialog(tk.Toplevel):
+    def __init__(self, parent: MainWindow, *, keys_path: str | None = None, default_target: str = "") -> None:
+        super().__init__(parent)
+        self.title("Патч — NSP с файлами для замены (RomFS / SD)")
+        self.transient(parent)
+        self.parent_window = parent
+        self._queue: queue.Queue = queue.Queue()
+        self._closing = False
+        self._busy = False
+        self._items: list[tuple[str, str]] = []  # (local_path, rel_inside_target)
+
+        self.var_target = tk.StringVar(value=default_target)
+        self.var_title = tk.StringVar(value=(f"{default_target} Patch" if default_target else ""))
+        self.var_publisher = tk.StringVar(value="nsp-nrobuilder")
+        self.var_version = tk.StringVar(value="1.0.0")
+        self.var_title_id = tk.StringVar()
+        self.var_next_nro = tk.StringVar(value="")
+        self.var_keys = tk.StringVar(value=keys_path or (str(find_keys_file()) if find_keys_file() else ""))
+        self.var_output = tk.StringVar(value=str(DEFAULT_OUT_DIR))
+        self.var_icon = tk.StringVar()
+        self.var_compress = tk.BooleanVar(value=True)
+        self.var_keep_plain = tk.BooleanVar(value=False)
+        self.var_status = tk.StringVar(value="Укажите папку игры на SD и добавьте файлы, которые нужно подменить в RomFS.")
+        self.var_progress = tk.DoubleVar(value=0.0)
+
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(60, self._poll)
+
+        self.update_idletasks()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(max(self.winfo_reqwidth() + 20, 920), sw - 60)
+        h = min(max(self.winfo_reqheight() + 20, 700), sh - 80)
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        self.geometry(f"{w}x{h}+{min(max(0, px + 30), max(0, sw - w - 20))}+{min(max(0, py + 20), max(0, sh - h - 40))}")
+        self.minsize(min(820, w), min(620, h))
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self, padding=(8, 6))
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(3, weight=1)
+        outer.rowconfigure(6, weight=1)
+
+        ttk.Label(
+            outer,
+            text=(
+                "Создаёт небольшой патч-NSP только с выбранными файлами. Можно выбрать режим: "
+                "RomFS-оверлей (подмена файлов только при запуске патча) или копирование на SD с заменой (файлы реально записываются в sdmc:/switch/<папка>/). "
+                "Установите NSP через DBI и запустите патч-титул."
+            ),
+            wraplength=860, foreground=ACCENT, justify="left",
+        ).grid(row=0, column=0, sticky="w")
+
+        tgt = ttk.LabelFrame(outer, text="Игра на SD (куда применять патч)", padding=6)
+        tgt.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        tgt.columnconfigure(1, weight=1)
+        ttk.Label(tgt, text="Папка в sdmc:/switch/:").grid(row=0, column=0, sticky="w")
+        self.entry_target = ttk.Entry(tgt, textvariable=self.var_target)
+        self.entry_target.grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Label(tgt, text="например: clx  (или switch/clx)", foreground=MUTED).grid(row=0, column=2, sticky="w")
+        ttk.Label(tgt, text="Запустить NRO (цель):").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Entry(tgt, textvariable=self.var_next_nro).grid(row=1, column=1, sticky="ew", padx=(4, 4), pady=(4, 0))
+        ttk.Label(tgt, text="пусто = sdmc:/switch/<папка>/<папка>.nro (укажите точный NRO игры!)", foreground=MUTED).grid(row=1, column=2, sticky="w", pady=(4, 0))
+
+        self.var_apply_mode = tk.StringVar(value="overlay")
+        mode_row = ttk.Frame(tgt)
+        mode_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(mode_row, text="Режим применения:").pack(side="left")
+        ttk.Radiobutton(mode_row, text="RomFS-оверлей (только при запуске этого патча)", variable=self.var_apply_mode, value="overlay").pack(side="left", padx=(8, 0))
+        ttk.Radiobutton(mode_row, text="Скопировать на SD с заменой (применится к игре)", variable=self.var_apply_mode, value="sd_copy").pack(side="left", padx=(8, 0))
+
+        files_box = ttk.LabelFrame(outer, text="Файлы для подмены в RomFS (будут помещены в патч-NSP)", padding=6)
+        files_box.grid(row=2, column=0, sticky="nsew", pady=(6, 0))
+        files_box.columnconfigure(0, weight=1)
+        files_box.rowconfigure(0, weight=1)
+        cols = ("local", "rel")
+        self.tree = ttk.Treeview(files_box, columns=cols, show="headings", height=8, selectmode="extended")
+        self.tree.heading("local", text="Локальный файл/папка")
+        self.tree.heading("rel", text="Путь внутри папки игры (относительно sdmc:/switch/<папка>)")
+        self.tree.column("local", width=420, anchor="w")
+        self.tree.column("rel", width=360, anchor="w")
+        ysb = ttk.Scrollbar(files_box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=ysb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        fbtns = ttk.Frame(files_box)
+        fbtns.grid(row=0, column=2, sticky="ns", padx=(6, 0))
+        ttk.Button(fbtns, text="Добавить файл...", command=self._add_file).pack(fill="x")
+        ttk.Button(fbtns, text="Добавить папку...", command=self._add_folder).pack(fill="x", pady=(4, 0))
+        ttk.Button(fbtns, text="Удалить выбранное", command=self._remove_selected).pack(fill="x", pady=(4, 0))
+        ttk.Button(fbtns, text="Очистить", command=self._clear_items).pack(fill="x", pady=(4, 0))
+        ttk.Label(files_box, text="Подсказка: можно добавить папку целиком. Путь назначения — куда положить внутри папки игры (например: data или game.nro).", foreground=MUTED, wraplength=860, justify="left").grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        meta = ttk.LabelFrame(outer, text="Метаданные патч-NSP (можно оставить по умолчанию)", padding=6)
+        meta.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        meta.columnconfigure(1, weight=1)
+        meta.columnconfigure(3, weight=1)
+        ttk.Label(meta, text="Название:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(meta, textvariable=self.var_title).grid(row=0, column=1, sticky="ew", padx=(4, 8))
+        ttk.Label(meta, text="Версия:").grid(row=0, column=2, sticky="w")
+        ttk.Entry(meta, textvariable=self.var_version).grid(row=0, column=3, sticky="ew", padx=(4, 0))
+        ttk.Label(meta, text="Издатель:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Entry(meta, textvariable=self.var_publisher).grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=(4, 0))
+        ttk.Label(meta, text="Title ID:").grid(row=1, column=2, sticky="w", pady=(4, 0))
+        ttk.Entry(meta, textvariable=self.var_title_id).grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=(4, 0))
+        ttk.Label(meta, text="Иконка (опц.):").grid(row=2, column=0, sticky="w", pady=(4, 0))
+        icon_row = ttk.Frame(meta)
+        icon_row.grid(row=2, column=1, columnspan=3, sticky="ew", pady=(4, 0))
+        icon_row.columnconfigure(0, weight=1)
+        ttk.Entry(icon_row, textvariable=self.var_icon).grid(row=0, column=0, sticky="ew", padx=(4, 4))
+        ttk.Button(icon_row, text="Выбрать...", command=self._browse_icon).grid(row=0, column=1)
+
+        out = ttk.LabelFrame(outer, text="Сборка", padding=6)
+        out.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        out.columnconfigure(1, weight=1)
+        ttk.Label(out, text="prod.keys:").grid(row=0, column=0, sticky="w")
+        kr = ttk.Frame(out)
+        kr.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        kr.columnconfigure(0, weight=1)
+        ttk.Entry(kr, textvariable=self.var_keys).grid(row=0, column=0, sticky="ew")
+        ttk.Button(kr, text="Выбрать...", command=self._browse_keys).grid(row=0, column=1, padx=(4, 0))
+        ttk.Label(out, text="Папка вывода:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        orow = ttk.Frame(out)
+        orow.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(4, 0))
+        orow.columnconfigure(0, weight=1)
+        ttk.Entry(orow, textvariable=self.var_output).grid(row=0, column=0, sticky="ew")
+        ttk.Button(orow, text="Выбрать...", command=self._browse_output).grid(row=0, column=1, padx=(4, 0))
+        opts = ttk.Frame(out)
+        opts.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(opts, text="Сжать NSP (LZ4, рекомендуется)", variable=self.var_compress).pack(side="left")
+        ttk.Checkbutton(opts, text="Оставить несжатый NSP рядом", variable=self.var_keep_plain).pack(side="left", padx=(12, 0))
+
+        logf = ttk.LabelFrame(outer, text="Журнал", padding=3)
+        logf.grid(row=6, column=0, sticky="nsew", pady=(6, 0))
+        logf.columnconfigure(0, weight=1)
+        logf.rowconfigure(0, weight=1)
+        self.txt_log = ScrolledText(logf, height=8, state="disabled", wrap="word", font=("Consolas", 9))
+        self.txt_log.grid(row=0, column=0, sticky="nsew")
+        bottom = ttk.Frame(outer)
+        bottom.grid(row=7, column=0, sticky="ew", pady=(6, 0))
+        bottom.columnconfigure(1, weight=1)
+        self.btn_build = ttk.Button(bottom, text="Собрать патч-NSP", command=self._start)
+        self.btn_build.grid(row=0, column=0, ipadx=8)
+        ttk.Button(bottom, text="Закрыть", command=self._on_close).grid(row=0, column=2)
+        self.progress = ttk.Progressbar(outer, variable=self.var_progress, maximum=1.0)
+        self.progress.grid(row=8, column=0, sticky="ew", pady=(4, 0))
+        ttk.Label(outer, textvariable=self.var_status, foreground="#333333").grid(row=9, column=0, sticky="w", pady=(2, 0))
+        self._log("Выберите режим: RomFS-оверлей (подмена файлов только при запуске патча) или копирование на SD с заменой (файлы запишутся в sdmc:/switch/<папка>/).")
+
+    def _log(self, msg: str) -> None:
+        if self._closing:
+            return
+        def _append() -> None:
+            if self._closing:
+                return
+            try:
+                self.txt_log.configure(state="normal")
+                self.txt_log.insert("end", msg + "\n")
+                self.txt_log.see("end")
+                self.txt_log.configure(state="disabled")
+            except tk.TclError:
+                pass
+        try:
+            self.after(0, _append)
+        except tk.TclError:
+            pass
+
+    def _refresh_tree(self) -> None:
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        for local, rel in self._items:
+            self.tree.insert("", "end", values=(local, rel))
+
+    def _ask_rel(self, default_rel: str) -> str | None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Путь в папке игры")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Куда положить внутри папки игры?\n(относительный путь, например: game.nro или data/config.ini)", justify="left").pack(anchor="w")
+        var = tk.StringVar(value=default_rel)
+        entry = ttk.Entry(frm, textvariable=var, width=56)
+        entry.pack(fill="x", pady=(8, 8))
+        entry.select_range(0, "end")
+        entry.focus_set()
+        result: dict[str, str | None] = {"value": None}
+        def ok(_e=None) -> None:
+            result["value"] = var.get()
+            dlg.destroy()
+        def cancel(_e=None) -> None:
+            result["value"] = None
+            dlg.destroy()
+        btns = ttk.Frame(frm)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="OK", command=ok).pack(side="right")
+        ttk.Button(btns, text="Отмена", command=cancel).pack(side="right", padx=(0, 6))
+        dlg.bind("<Return>", ok)
+        dlg.bind("<Escape>", cancel)
+        dlg.update_idletasks()
+        px = self.winfo_rootx()
+        py = self.winfo_rooty()
+        dlg.geometry(f"+{px + 80}+{py + 80}")
+        self.wait_window(dlg)
+        return result["value"]
+
+    def _add_file(self) -> None:
+        path = filedialog.askopenfilename(title="Выберите файл для патча", parent=self)
+        if not path:
+            return
+        p = Path(path)
+        rel = self._ask_rel(p.name)
+        if rel is None:
+            return
+        self._items.append((str(p), (rel or p.name).replace("\\", "/").strip("/")))
+        self._refresh_tree()
+
+    def _add_folder(self) -> None:
+        path = filedialog.askdirectory(title="Выберите папку для патча", parent=self)
+        if not path:
+            return
+        p = Path(path)
+        rel = self._ask_rel(p.name)
+        if rel is None:
+            return
+        self._items.append((str(p), rel.replace("\\", "/").strip("/")))
+        self._refresh_tree()
+
+    def _remove_selected(self) -> None:
+        sel = list(self.tree.selection())
+        if not sel:
+            return
+        indices = []
+        for item in sel:
+            try:
+                indices.append(self.tree.index(item))
+            except Exception:
+                pass
+        for idx in sorted(set(indices), reverse=True):
+            if 0 <= idx < len(self._items):
+                del self._items[idx]
+        self._refresh_tree()
+
+    def _clear_items(self) -> None:
+        self._items.clear()
+        self._refresh_tree()
+
+    def _browse_keys(self) -> None:
+        path = filedialog.askopenfilename(title="Выберите prod.keys", filetypes=[("Keys", "*.keys *.dat *.txt"), ("Все файлы", "*.*")], parent=self)
+        if path:
+            self.var_keys.set(path)
+
+    def _browse_output(self) -> None:
+        path = filedialog.askdirectory(title="Папка для результата", parent=self)
+        if path:
+            self.var_output.set(path)
+
+    def _browse_icon(self) -> None:
+        path = filedialog.askopenfilename(title="Иконка (JPEG/PNG/...)", filetypes=[("Изображения", "*.jpg *.jpeg *.png *.bmp *.webp"), ("Все файлы", "*.*")], parent=self)
+        if path:
+            self.var_icon.set(path)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        state = "disabled" if busy else "normal"
+        try:
+            self.btn_build.configure(state=state)
+        except Exception:
+            pass
+        try:
+            self.configure(cursor="watch" if busy else "")
+        except tk.TclError:
+            pass
+
+    def _start(self) -> None:
+        if self._busy:
+            return
+        target = self.var_target.get().strip()
+        if not target:
+            messagebox.showwarning("Патч", "Укажите папку игры в sdmc:/switch/ (например: clx).", parent=self)
+            return
+        if not self._items:
+            messagebox.showwarning("Патч", "Добавьте хотя бы один файл или папку для замены.", parent=self)
+            return
+        missing = [p for p, _ in self._items if not Path(p).exists()]
+        if missing:
+            messagebox.showerror("Патч", "Не найдены:\n" + "\n".join(missing[:10]), parent=self)
+            return
+        keys = self.var_keys.get().strip()
+        if not keys:
+            messagebox.showwarning("Патч", "Укажите prod.keys (нужны для сборки NSP).", parent=self)
+            return
+        files = [(Path(p), rel) for p, rel in self._items]
+        opts = PatchPackOptions(
+            target_switch_dir=target,
+            files=files,
+            output_dir=Path(self.var_output.get().strip() or DEFAULT_OUT_DIR),
+            title=self.var_title.get().strip() or None,
+            publisher=self.var_publisher.get().strip() or None,
+            version=self.var_version.get().strip() or None,
+            title_id=self.var_title_id.get().strip() or None,
+            icon_path=Path(self.var_icon.get().strip()) if self.var_icon.get().strip() else None,
+            keys_path=Path(keys),
+            next_nro=self.var_next_nro.get().strip() or None,
+            compress_lz=bool(self.var_compress.get()),
+            lz_exe=self.parent_window.lz_exe,
+            keep_plain=bool(self.var_keep_plain.get()),
+            apply_mode=(self.var_apply_mode.get() or "overlay"),
+        )
+        self.txt_log.configure(state="normal")
+        self.txt_log.delete("1.0", "end")
+        self.txt_log.configure(state="disabled")
+        self.var_progress.set(0.0)
+        self.var_status.set("Сборка патч-NSP...")
+        self._set_busy(True)
+        def worker() -> None:
+            try:
+                result = build_patch_pack_nsp(opts, log=lambda m: self._queue.put(("log", m)), progress=lambda p, st: self._queue.put(("progress", p, st)))
+                self._queue.put(("done", result))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception:
+                self._queue.put(("error", traceback.format_exc()))
+        threading.Thread(target=worker, daemon=True, name="nsp-patch-pack").start()
+
+    def _poll(self) -> None:
+        if self._closing:
+            return
+        try:
+            while True:
+                item = self._queue.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._log(item[1])
+                elif kind == "progress":
+                    self.var_progress.set(float(item[1]))
+                    self.var_status.set(str(item[2]))
+                elif kind == "done":
+                    result: PatchPackResult = item[1]
+                    self._set_busy(False)
+                    self.var_progress.set(1.0)
+                    self.var_status.set(f"Готово: {result.nsp_path.name}")
+                    msg = (
+                        "Патч-NSP собран:\n"
+                        f"{result.nsp_path}\n\n"
+                        f"Файлов: {result.file_count}\n"
+                        f"Для игры: sdmc:/switch/{result.target_switch_dir}/\n\n"
+                        "Дальше: установите NSP через DBI.\n"
+                    )
+                    if (self.var_apply_mode.get() or "overlay") == "sd_copy":
+                        msg += (
+                            "Режим: копирование на SD с заменой. Запустите этот патч-титул один раз — "
+                            "файлы скопируются в sdmc:/switch/<папка>/ и заменят существующие."
+                        )
+                    else:
+                        msg += (
+                            "Режим: RomFS-оверлей. Запускайте этот патч-титул — он подменит только выбранные файлы из RomFS "
+                            "(остальные файлы останутся на SD). Он не перезаписывает уже установленный NSP-файл на SD."
+                        )
+                    messagebox.showinfo("Патч-NSP готов", msg, parent=self)
+                    try:
+                        open_path_in_explorer(result.out_dir)
+                    except Exception:
+                        pass
+                elif kind == "error":
+                    self._set_busy(False)
+                    self.var_status.set("Ошибка")
+                    messagebox.showerror("Ошибка сборки патча", str(item[1]), parent=self)
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        try:
+            self.after(80, self._poll)
+        except tk.TclError:
+            pass
+
+    def _on_close(self) -> None:
+        if self._busy:
+            if not messagebox.askyesno("Патч", "Идёт сборка. Закрыть окно?", parent=self):
                 return
         self._closing = True
         try:
