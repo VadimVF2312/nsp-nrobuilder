@@ -452,6 +452,17 @@ class BuildIntegrationTests(unittest.TestCase):
                 self.assertTrue((demo / "demo.nro").is_file())
                 self.assertTrue((root / "romfs" / "overlayFirst").is_file())
                 self.assertFalse((root / "romfs" / "patchApply").exists())
+                # загрузчик в пересобранном NSP обновлён до актуальной версии
+                self.assertEqual((root / "exefs" / "main").read_bytes(), LOADER_NSO.read_bytes())
+                npdm_info = npdm.inspect_npdm((root / "exefs" / "main.npdm").read_bytes())
+                self.assertEqual(npdm_info["program_id"], int(base.title_id, 16))
+                self.assertEqual(npdm_info["title_id_range_min"], int(base.title_id, 16))
+                # версия содержимого (content meta) повышена: v0 -> v1
+                self.assertTrue(root.name.endswith("[v1]"), root.name)
+                self.assertIn("[v1]", res.nsp_path.name)
+                self.assertNotIn("[LZ4]", res.nsp_path.name)
+                self.assertEqual(res.plain_nsp_path, res.nsp_path)
+                self.assertIsNone(res.lz_nsp_path)
             finally:
                 shutil.rmtree(info.extracted_dir.parent, ignore_errors=True)
 
@@ -491,8 +502,72 @@ class BuildIntegrationTests(unittest.TestCase):
                     (root / "romfs" / "nextNroPath").read_text(encoding="utf-8"),
                     "sdmc:/switch/demo/demo.nro",
                 )
+                self.assertEqual((root / "exefs" / "main").read_bytes(), LOADER_NSO.read_bytes())
+                npdm_info = npdm.inspect_npdm((root / "exefs" / "main.npdm").read_bytes())
+                self.assertEqual(npdm_info["program_id"], int(base.title_id, 16))
+                self.assertTrue(root.name.endswith("[v1]"), root.name)
             finally:
                 shutil.rmtree(info.extracted_dir.parent, ignore_errors=True)
+
+    def test_patch_install_over_lz_chain_bumps_title_version(self):
+        if find_lz_exe() is None:
+            self.skipTest("HacBrewPackLZ (bin/hacbrewpacklz.exe) не найден")
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src, keys = self._make_tree(td)
+            base = build_nsp(BuildOptions(
+                input_path=src, output_dir=td / "base", mode="embed", keys_path=keys, copy_sd=False,
+            ))
+            f1 = td / "one.txt"
+            f1.write_text("one", encoding="utf-8")
+            p1 = build_patch_pack_nsp(PatchPackOptions(
+                target_switch_dir="",
+                files=[(f1, "data/file.txt")],
+                output_dir=td / "p1",
+                keys_path=keys,
+                compress_lz=True,
+                apply_mode="install_over",
+                base_nsp=base.nsp_path,
+            ))
+            self.assertEqual(p1.lz_nsp_path, p1.nsp_path)
+            self.assertIsNone(p1.plain_nsp_path)
+            self.assertIn("[v1][LZ4]", p1.nsp_path.name)
+            info1 = inspect_nsp(p1.nsp_path, keys_path=keys)
+            try:
+                self.assertTrue(info1.extracted_dir.name.endswith("[v1]"), info1.extracted_dir.name)
+                self.assertEqual(
+                    (info1.extracted_dir / "romfs" / "payload" / "switch" / "demo" / "data" / "file.txt")
+                    .read_text(encoding="utf-8"),
+                    "one",
+                )
+            finally:
+                shutil.rmtree(info1.extracted_dir.parent, ignore_errors=True)
+
+            # повторный патч от предыдущего патча ещё повышает версию содержимого
+            f2 = td / "two.txt"
+            f2.write_text("two", encoding="utf-8")
+            p2 = build_patch_pack_nsp(PatchPackOptions(
+                target_switch_dir="",
+                files=[(f2, "data/file.txt")],
+                output_dir=td / "p2",
+                keys_path=keys,
+                compress_lz=False,
+                apply_mode="install_over",
+                base_nsp=p1.nsp_path,
+            ))
+            self.assertIsNone(p2.lz_nsp_path)
+            self.assertEqual(p2.plain_nsp_path, p2.nsp_path)
+            self.assertIn("[v2]", p2.nsp_path.name)
+            info2 = inspect_nsp(p2.nsp_path, keys_path=keys)
+            try:
+                self.assertTrue(info2.extracted_dir.name.endswith("[v2]"), info2.extracted_dir.name)
+                self.assertEqual(
+                    (info2.extracted_dir / "romfs" / "payload" / "switch" / "demo" / "data" / "file.txt")
+                    .read_text(encoding="utf-8"),
+                    "two",
+                )
+            finally:
+                shutil.rmtree(info2.extracted_dir.parent, ignore_errors=True)
 
     def test_missing_keys(self):
         with tempfile.TemporaryDirectory() as td:

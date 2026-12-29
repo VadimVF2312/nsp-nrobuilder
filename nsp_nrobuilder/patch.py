@@ -13,7 +13,7 @@ from .errors import ToolError
 from .icon import make_icon, normalize_icon_bytes
 from .keys import Keys, load_keys, write_hacbrewpack_keys
 from .npdm import inspect_npdm, patch_npdm
-from .paths import DEFAULT_OUT_DIR, HACBREWPACK, find_lz_exe
+from .paths import DEFAULT_OUT_DIR, HACBREWPACK, LOADER_NPDM, LOADER_NSO, find_lz_exe
 from .util import (
     LogFn,
     ProgressFn,
@@ -104,6 +104,12 @@ def _find_extracted_root(tmp_out: Path) -> Path:
     raise ToolError(
         "Не удалось найти распакованное содержимое NSP (ожидались папки control/exefs/romfs)."
     )
+
+
+def _extracted_title_version(extracted: Path) -> int:
+    """Версия содержимого (content meta) из имени папки распаковки hacbrewpacklz: ... [vN]."""
+    m = re.search(r"\[v(\d+)\]$", extracted.name)
+    return int(m.group(1)) if m else 0
 
 
 def _detect_main_nro(extracted: Path) -> tuple[str | None, str | None]:
@@ -507,13 +513,27 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
 
         install_target: str | None = None
         base_had_payload: bool | None = None
+        new_title_version: int | None = None
         if opts.install_over:
+            if not (extracted / "romfs" / "nextNroPath").is_file():
+                raise ToolError(
+                    "Исходный NSP не содержит romfs/nextNroPath — он не собран nsp-nrobuilder "
+                    "(нужен forwarder/embed NSP этого инструмента). Установка поверх такого NSP невозможна."
+                )
             install_target, base_had_payload = _detect_install_target(
                 extracted, opts.target_switch_dir, next_nro_path, main_nro_internal
             )
             say(f"Папка игры на SD: sdmc:/switch/{install_target}")
             if not opts.target_files:
                 raise ToolError("Для установки патча поверх NSP не выбрано ни одного файла для замены.")
+            base_tv = _extracted_title_version(extracted)
+            if base_tv >= 0xFFFFFFFF:
+                raise ToolError("Версия содержимого исходного NSP уже максимальна — увеличить её нельзя.")
+            new_title_version = base_tv + 1
+            say(
+                f"Версия содержимого (content meta): v{base_tv} -> v{new_title_version} — "
+                "консоль увидит пересобранный NSP как обновление и заменит установленный титул."
+            )
             if base_had_payload:
                 say("Исходный NSP содержит встроенные данные игры (embed) — заменяю файлы внутри NSP.")
             else:
@@ -569,7 +589,7 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
                 # существующих, чтобы старые копии на SD не перекрыли замену.
                 (extracted / "romfs" / "patchApply").write_bytes(b"1")
                 replaced.append("romfs/patchApply")
-                say("Добавлен маркер patchApply: при первом запуске файлы будут записаны на SD с заменой.")
+                say("Добавлен маркер patchApply: при запуске файлы будут записаны на SD с заменой.")
             else:
                 # Встроенный NSP: чтобы заменённые файлы (в т.ч. основной NRO) не перекрылись
                 # старыми копиями на SD, включаем режим RomFS-first для чтения payload.
@@ -577,6 +597,21 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
                 replaced.append("romfs/overlayFirst")
                 say("Добавлен маркер overlayFirst: заменённые файлы из RomFS имеют приоритет над старыми копиями на SD.")
                 say("Файлы заменены внутри RomFS NSP. После установки NSP поверх старого титула они заменят исходные.")
+
+            # Заменяем загрузчик на актуальный: даже если исходный NSP был собран старой
+            # версией инструмента, overlayFirst/patchApply точно сработают после установки.
+            for pth, what in (
+                (LOADER_NSO, "загрузчик assets/exefs/main"),
+                (LOADER_NPDM, "шаблон assets/exefs/main.npdm"),
+            ):
+                if not pth.is_file():
+                    raise ToolError(f"Отсутствует {what}: {pth}")
+            exefs_dir = extracted / "exefs"
+            exefs_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(LOADER_NSO, exefs_dir / "main")
+            shutil.copy2(LOADER_NPDM, exefs_dir / "main.npdm")
+            replaced += ["exefs/main", "exefs/main.npdm"]
+            say("Загрузчик обновлён до актуальной версии (поддержка overlayFirst / patchApply).")
 
         # metadata/icon
         meta_changed = any([opts.title, opts.publisher, opts.version, opts.title_id, opts.icon_path])
@@ -615,6 +650,9 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
                 raise ToolError("Пакер не создал NSP-файл.")
             return built[-1]
 
+        tv_args = (
+            ["--titleversion", f"{new_title_version:08X}"] if new_title_version is not None else []
+        )
         if compress:
             if lz_exe is None:
                 raise ToolError("Для сборки сжатого (LZ4) NSP нужен hacbrewpacklz.exe (bin/).")
@@ -622,7 +660,7 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
             nsp_tmp_out.mkdir()
             say("Сборка hacbrewpacklz (сжатый LZ4 NSP)...")
             proc = run_command(
-                [lz_exe, "--titleid", tid_new, "--nspdir", nsp_tmp_out, "--nologo", "--keygeneration", "1", "-k", keys_dat],
+                [lz_exe, *tv_args, "--titleid", tid_new, "--nspdir", nsp_tmp_out, "--nologo", "--keygeneration", "1", "-k", keys_dat],
                 cwd=extracted,
             )
             if proc.returncode != 0:
@@ -634,7 +672,24 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
         else:
             nsp_tmp_out = build_dir / "plainout"
             nsp_tmp_out.mkdir()
-            if HACBREWPACK.is_file():
+            if new_title_version is not None:
+                # hacbrewpack не умеет задавать версию содержимого, а hacbrewpacklz
+                # с --nocompress собирает обычный несжатый NSP и умеет --titleversion.
+                if lz_exe is None:
+                    raise ToolError("Для сборки NSP с версией содержимого нужен hacbrewpacklz.exe (bin/).")
+                say("Сборка hacbrewpacklz --nocompress (обычный несжатый NSP)...")
+                proc = run_command(
+                    [lz_exe, "--nocompress", *tv_args, "--titleid", tid_new, "--nspdir", nsp_tmp_out,
+                     "--nologo", "--keygeneration", "1", "-k", keys_dat],
+                    cwd=extracted,
+                )
+                if proc.returncode != 0:
+                    tail = "\n".join((proc.stdout or "").strip().splitlines()[-20:])
+                    raise ToolError(f"Не удалось собрать NSP (код {proc.returncode}):\n{tail}")
+                final_nsp = _pick_nsp(nsp_tmp_out)
+                final_is_lz = False
+                say(f"Готов обычный NSP: {final_nsp.name} ({human_size(final_nsp.stat().st_size)})")
+            elif HACBREWPACK.is_file():
                 say("Сборка hacbrewpack (обычный несжатый NSP)...")
                 proc = run_command(
                     [HACBREWPACK, "--titleid", tid_new, "--nspdir", nsp_tmp_out, "--nologo", "--keygeneration", "1", "-k", keys_dat],
@@ -652,7 +707,7 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
                     raise ToolError("Не найден ни hacbrewpack.exe, ни hacbrewpacklz.exe для сборки NSP.")
                 say("hacbrewpack.exe не найден, собираю через hacbrewpacklz (получится сжатый LZ4-NSP).")
                 proc = run_command(
-                    [lz_exe, "--titleid", tid_new, "--nspdir", nsp_tmp_out, "--nologo", "--keygeneration", "1", "-k", keys_dat],
+                    [lz_exe, *tv_args, "--titleid", tid_new, "--nspdir", nsp_tmp_out, "--nologo", "--keygeneration", "1", "-k", keys_dat],
                     cwd=extracted,
                 )
                 if proc.returncode != 0:
@@ -669,13 +724,18 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
             dest.parent.mkdir(parents=True, exist_ok=True)
         else:
             safe = safe_filename(f"{title_new} [{tid_new.upper()}]", 120)
-            suffix = " [v0][LZ4]" if final_is_lz and not LZ_NAME_RE.search(final_nsp.name) else ""
-            # preserve builder-like naming
-            name = f"{safe}{suffix}.nsp" if suffix else f"{safe}.nsp"
-            # but prefer actual name if it already contains markers
-            if LZ_NAME_RE.search(final_nsp.name) or not final_is_lz:
-                # keep meaningful name but ensure .nsp
-                name = final_nsp.name if final_nsp.name.lower().endswith('.nsp') else (final_nsp.name + '.nsp')
+            if final_is_lz:
+                if LZ_NAME_RE.search(final_nsp.name):
+                    name = final_nsp.name
+                else:
+                    tv = new_title_version if new_title_version is not None else 0
+                    name = f"{safe} [v{tv}][LZ4].nsp"
+            elif new_title_version is not None:
+                # install-over без сжатия: осмысленное имя с версией содержимого
+                name = f"{safe} [v{new_title_version}].nsp"
+            else:
+                # preserve actual name (обычно <titleid>.nsp) для прочих патчей
+                name = final_nsp.name if final_nsp.name.lower().endswith(".nsp") else (final_nsp.name + ".nsp")
             dest = out_dir / name
         if dest.exists() and dest.resolve() == nsp_path.resolve():
             # avoid overwriting source in place mid-way; we already built to temp

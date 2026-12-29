@@ -239,7 +239,8 @@ def _cmd_patch_pack(args: argparse.Namespace) -> int:
         print(f"  Title ID:  {result.title_id.upper()} (сохранён от исходного NSP)")
         print(f"  Для игры:  sdmc:/switch/{result.target_switch_dir}/")
         print(f"  Файлов:    {result.file_count} ({human_size(result.total_bytes)})")
-        print("  Установите этот NSP через DBI поверх уже установленной игры — DBI заменит титул, файлы заменятся.")
+        print("  Установите этот NSP через DBI поверх уже установленной игры — версия содержимого повышена,")
+        print("  консоль/DBI установит его как обновление, заменит титул и файлы.")
         if result.base_had_payload:
             print("  Исходный NSP встроенный (embed): файлы заменены внутри RomFS NSP (overlayFirst — приоритет над старыми копиями на SD).")
         else:
