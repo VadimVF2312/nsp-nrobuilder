@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -15,6 +14,12 @@ from .keys import Keys, load_keys, write_hacbrewpack_keys
 from .npdm import patch_npdm, inspect_npdm
 from .paths import DEFAULT_OUT_DIR, HACBREWPACK, LOADER_NPDM, LOADER_NSO, find_lz_exe
 from .port import PortInfo, scan_port
+from .switch_paths import (
+    layeredfs_payload_rel,
+    layeredfs_romfs_rel,
+    normalize_switch_target,
+    normalize_title_id,
+)
 from .util import (
     LogFn,
     ProgressFn,
@@ -27,9 +32,6 @@ from .util import (
     validate_rel_path,
 )
 
-TID_RE = re.compile(r"^[0-9a-f]{16}$")
-TID_MIN = 0x0100000000000000
-TID_MAX = 0x0FFFFFFFFFFFFFFF
 EMBED_MAX_WARN = 1024 * 1024 * 1024  # 1 ГиБ — предупреждаем о размере
 EMBED_FAT32_WARN = 4 * 1024 * 1024 * 1024  # 4 ГиБ — предел одного файла на FAT32
 
@@ -71,29 +73,6 @@ class BuildResult:
     logs: list[str]
 
 
-def normalize_title_id(value: str) -> str:
-    s = value.strip().lower()
-    if s.startswith("0x"):
-        s = s[2:]
-    s = s.strip()
-    if not s:
-        raise ToolError("Title ID пустой")
-    if not TID_RE.match(s):
-        raise ToolError(
-            "Title ID должен состоять ровно из 16 hex-символов (0-9, a-f), например: 0100a1b2c3d40000"
-        )
-    tid = int(s, 16)
-    if tid < TID_MIN or tid > TID_MAX:
-        raise ToolError(
-            "Title ID вне допустимого диапазона 0100000000000000–0fffffffffffffff "
-            f"(получено {s})"
-        )
-    if tid > 0x01FFFFFFFFFFFFFF:
-        # hacbrewpack тоже предупреждает, но собрать не мешает
-        pass
-    return s
-
-
 def default_title_id(port: PortInfo) -> str:
     """Детерминированный Title ID из идентичности порта: 01 + 11 hex + 000."""
     seed = f"{port.port_name}|{port.nro_rel}".encode("utf-8")
@@ -113,28 +92,8 @@ def _make_output_dir_name(title: str, tid: str) -> str:
 
 
 def _normalize_patch_target(value: str) -> str:
-    """Normalize target path under sdmc:/switch/.
-
-    Accepts forms like "clx", "switch/clx", "/switch/clx", "sdmc:/switch/clx".
-    Returns relative path under switch/ (e.g. "clx" or "clx/subdir").
-    """
-    raw = (value or "").strip().replace("\\", "/")
-    while raw.startswith("/"):
-        raw = raw[1:]
-    low = raw.lower()
-    if low.startswith("sdmc:/"):
-        raw = raw[6:]
-        low = raw.lower()
-    if low.startswith("switch/"):
-        raw = raw[7:]
-    raw = raw.strip("/")
-    if not raw:
-        raise ToolError("Укажите папку игры в switch/ (например: clx).")
-    parts = [p for p in raw.split("/") if p]
-    if any(p in (".", "..") for p in parts):
-        raise ToolError("Некорректный путь папки игры.")
-    cleaned = "/".join(validate_rel_path(p) for p in parts)
-    return cleaned
+    """См. switch_paths.normalize_switch_target (оставлено для patch.py)."""
+    return normalize_switch_target(value)
 
 
 def _collect_patch_files(items: list[tuple[Path, str]]) -> list[tuple[Path, str]]:
@@ -195,13 +154,13 @@ class PatchPackOptions:
     lz_exe: Path | None = None
     keep_plain: bool = False
     keep_temp: bool = False
-    apply_mode: str = "overlay"     # "install_over" | "overlay" | "sd_copy"
-    base_nsp: Path | None = None    # исходный NSP для режима install_over
+    apply_mode: str = "layeredfs"   # "layeredfs" | "install_over" | "overlay" | "sd_copy" | "auto"
+    base_nsp: Path | None = None    # исходный NSP только для режима install_over
 
 
 @dataclass
 class PatchPackResult:
-    nsp_path: Path
+    nsp_path: Path | None
     lz_nsp_path: Path | None
     plain_nsp_path: Path | None
     out_dir: Path
@@ -217,6 +176,7 @@ class PatchPackResult:
     apply_mode: str = "overlay"
     replaced: list[str] = field(default_factory=list)
     base_had_payload: bool | None = None
+    sd_root: Path | None = None      # готовое дерево для копирования в корень SD (LayeredFS)
 
 
 def _default_patch_title_id(target_switch_dir: str, title: str) -> str:
@@ -225,6 +185,127 @@ def _default_patch_title_id(target_switch_dir: str, title: str) -> str:
     # Use 01 prefix with distinct suffix to avoid colliding with normal game IDs.
     tid = "01" + h[:11] + "f00"
     return normalize_title_id(tid)
+
+
+def _build_layeredfs_patch_pack(
+    opts: PatchPackOptions,
+    *,
+    say,
+    logs: list[str],
+    prog_fn: ProgressFn,
+) -> PatchPackResult:
+    """Собирает SD-дерево Atmosphere LayeredFS для уже установленного NSP.
+
+    Исходный .nsp не нужен: файлы кладутся в
+    SD/atmosphere/contents/<lowercase-tid>/romfs/payload/switch/<target>/...
+    плюс маркер overlayFirst. После копирования SD на карту памяти
+    Atmosphere подменяет файлы установленного титула.
+    """
+    tid_raw = (opts.title_id or "").strip()
+    if not tid_raw:
+        raise ToolError(
+            "Для режима LayeredFS укажите Title ID установленной игры "
+            "(16 hex, например 0100a1b2c3d40000)."
+        )
+    tid_hex = normalize_title_id(tid_raw)
+    target = _normalize_patch_target(opts.target_switch_dir)
+
+    files = _collect_patch_files(opts.files)
+    total_bytes = sum(fp.stat().st_size for fp, _ in files)
+    say("Режим: Atmosphere LayeredFS для уже установленного NSP (исходный .nsp не нужен).")
+    say(f"Title ID установленной игры: {tid_hex.upper()}")
+    say(f"Папка игры на SD: sdmc:/switch/{target}")
+    say(f"Файлов в патче: {len(files)} ({human_size(total_bytes)})")
+    for fp, rel in files[:30]:
+        say(f"  + {rel} <= {fp.name}")
+    if len(files) > 30:
+        say(f"  ... и ещё {len(files) - 30} файл(ов)")
+
+    out_root = Path(opts.output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    title = f"{target} LayeredFS"
+    dest_dir = out_root / _make_output_dir_name(title, tid_hex)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    old_sd = dest_dir / "SD"
+    if old_sd.exists():
+        shutil.rmtree(old_sd)
+
+    sd_root = dest_dir / "SD"
+    romfs_rel = layeredfs_romfs_rel(tid_hex)
+    payload_rel = layeredfs_payload_rel(tid_hex, target)
+    romfs_root = sd_root / Path(romfs_rel)
+    payload_root = sd_root / Path(payload_rel)
+    payload_root.mkdir(parents=True, exist_ok=True)
+    (romfs_root / "overlayFirst").write_bytes(b"1")
+    say(f"SD-дерево LayeredFS: {sd_root}")
+    say(f"Внутри карты: sdmc:/{romfs_rel}/...")
+    say("Копирование файлов в SD/atmosphere/contents/... (payload/switch/...)...")
+    prog_fn(0.05, "Подготовка файлов LayeredFS...")
+    copied: list[str] = []
+    for i, (src, rel) in enumerate(files, start=1):
+        dst = payload_root / Path(rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        copied.append(f"romfs/payload/switch/{target}/{rel}")
+        if i % 20 == 0 or i == len(files):
+            prog_fn(0.05 + 0.85 * (i / max(1, len(files))), f"Файлы LayeredFS: {i}/{len(files)}")
+    say("Файлы подготовлены. Добавлен маркер overlayFirst (файлы из LayeredFS важнее старых копий на SD).")
+
+    note = [
+        f"nsp-nrobuilder — {title}",
+        f"Title ID установленного NSP: {tid_hex.upper()}",
+        f"Папка игры на SD: sdmc:/switch/{target}",
+        "",
+        "Патч для УЖЕ УСТАНОВЛЕННОГО NSP через Atmosphere LayeredFS.",
+        "Исходный .nsp на компьютере не нужен, пересобирать и переустанавливать NSP не нужно.",
+        "",
+        "1. Скопируйте содержимое папки SD на корень карты памяти (sdmc:/):",
+        f"     {romfs_rel}/...  ->  sdmc:/{romfs_rel}/...",
+        "   Можно через MTP (кнопка «Отправить через DBI (MTP)…» / «RomFS Explorer (MTP)…»)",
+        "   или вручную через картридер.",
+        f"   Файлы лежат в: sdmc:/{payload_rel}/...",
+        "2. Полностью закройте и запустите установленную игру (при необходимости перезагрузите консоль).",
+        "",
+        "Что происходит:",
+        f"  - Atmosphere подменяет файлы установленного титула {tid_hex.upper()} из",
+        "    atmosphere/contents/<TitleID>/romfs/... без изменения самого NSP;",
+        "  - маркер overlayFirst заставляет загрузчик nsp-nrobuilder читать файлы из LayeredFS",
+        "    раньше старых копий на SD (sdmc:/switch/...);",
+        "  - новые файлы из LayeredFS тоже доступны игре.",
+        "",
+        "Ограничения:",
+        "  - LayeredFS работает только с установленным NSP, собранным nsp-nrobuilder",
+        "    (embed или форвардер с загрузчиком, поддерживающим overlay/overlayFirst).",
+        "    Для очень старых сборок обновите установленный NSP или используйте режим install-over.",
+        "  - Удалить файл, встроенный в сам NSP, через LayeredFS нельзя: можно удалить только",
+        "    переопределение в atmosphere/contents/... (тогда вернётся оригинал из NSP).",
+        "    Файлы в sdmc:/switch/... удаляются физически (RomFS Explorer).",
+        "  - Нужен установленный Atmosphère (LayeredFS входит в Atmosphère).",
+        "",
+        "Что заменено/добавлено:",
+    ]
+    for item in copied:
+        note.append(f"  - {item}")
+    (dest_dir / "УСТАНОВКА_ПАТЧ.txt").write_text("\n".join(note) + "\n", encoding="utf-8-sig")
+    prog_fn(1.0, "Готово")
+    say("Готово. Скопируйте папку SD на карту памяти и перезапустите установленную игру.")
+    return PatchPackResult(
+        nsp_path=None,
+        lz_nsp_path=None,
+        plain_nsp_path=None,
+        out_dir=dest_dir,
+        title=title,
+        title_id=tid_hex,
+        version="",
+        target_switch_dir=target,
+        file_count=len(files),
+        total_bytes=total_bytes,
+        nsp_size=0,
+        lz_size=None,
+        logs=logs,
+        apply_mode="layeredfs",
+        sd_root=sd_root,
+    )
 
 
 def _build_install_over_patch_pack(
@@ -378,16 +459,16 @@ def build_patch_pack_nsp(
     log: LogFn | None = None,
     progress: ProgressFn | None = None,
 ) -> PatchPackResult:
-    """Build a patch NSP.
+    """Build a patch for an already installed game.
 
     Modes:
-    - install_over: rebuilds the original NSP with selected files replaced in
-      romfs/payload/switch/<target>/... and keeps the original Title ID, so installing it via
-      DBI replaces the already installed title. Base NSP is required.
-    - overlay: writes overlayFirst marker; loader prefers payload files from RomFS
-      over SD when this patch title is launched (RomFS overlay).
-    - sd_copy: writes patchApply marker; loader copies payload files to SD (overwriting)
-      when this patch title is launched, then launches next_nro.
+    - layeredfs: NO base NSP required. Writes an SD tree for Atmosphere
+      LayeredFS: SD/atmosphere/contents/<lowercase-tid>/romfs/overlayFirst and
+      .../payload/switch/<target>/...; the installed NSP is not rebuilt.
+    - install_over: optional fallback that rebuilds the original NSP with
+      selected files replaced and keeps the original Title ID. Base NSP required.
+    - overlay: separate patch title (overlayFirst) with RomFS payload.
+    - sd_copy: separate patch title (patchApply) that copies payload to SD on launch.
     """
     log_fn = log or noop_log
     prog_fn = progress or noop_progress
@@ -397,9 +478,28 @@ def build_patch_pack_nsp(
         logs.append(msg)
         log_fn(msg)
 
-    apply_mode = (opts.apply_mode or "overlay").strip().lower()
-    if apply_mode not in ("install_over", "overlay", "sd_copy"):
+    raw_mode = (opts.apply_mode or "auto").strip().replace("-", "_").lower()
+    if raw_mode == "auto":
+        # Без исходного NSP основной режим — LayeredFS (исходный NSP не нужен).
+        apply_mode = "install_over" if opts.base_nsp else "layeredfs"
+    else:
+        aliases = {
+            "layered": "layeredfs",
+            "layered_fs": "layeredfs",
+            "layeredfs": "layeredfs",
+            "installed": "layeredfs",
+            "install_over": "install_over",
+            "installover": "install_over",
+            "overlay": "overlay",
+            "sd_copy": "sd_copy",
+            "sdcopy": "sd_copy",
+        }
+        apply_mode = aliases.get(raw_mode, raw_mode)
+    if apply_mode not in ("layeredfs", "install_over", "overlay", "sd_copy"):
         raise ToolError(f"Неизвестный режим применения патча: {opts.apply_mode!r}")
+
+    if apply_mode == "layeredfs":
+        return _build_layeredfs_patch_pack(opts, say=say, logs=logs, prog_fn=prog_fn)
 
     if apply_mode == "install_over":
         return _build_install_over_patch_pack(opts, say=say, logs=logs, prog_fn=prog_fn)
@@ -473,10 +573,6 @@ def build_patch_pack_nsp(
         (exefs_dir / "main.npdm").write_bytes(npdm_bytes)
         (control_dir / "control.nacp").write_bytes(nacp_bytes)
         (control_dir / "icon_AmericanEnglish.dat").write_bytes(icon_bytes)
-
-        apply_mode = (opts.apply_mode or "overlay").strip().lower()
-        if apply_mode not in ("overlay", "sd_copy"):
-            raise ToolError(f"Неизвестный режим применения патча: {opts.apply_mode!r}")
 
         if apply_mode == "sd_copy":
             # Copy payload files to SD on launch (overwriting), then continue.
@@ -586,7 +682,6 @@ def build_patch_pack_nsp(
         primary_nsp = lz_result_path if lz_result_path is not None else nsp_dest
         primary_size = (lz_size or 0) if lz_result_path is not None else nsp_size
 
-        apply_mode = (opts.apply_mode or "overlay").strip().lower()
         if apply_mode == "sd_copy":
             note = [
                 f"nsp-nrobuilder — {title}",
@@ -645,7 +740,7 @@ def build_patch_pack_nsp(
         (dest_dir / "УСТАНОВКА_ПАТЧ.txt").write_text("\n".join(note) + "\n", encoding="utf-8-sig")
 
         prog_fn(1.0, "Готово")
-        if (opts.apply_mode or "overlay").strip().lower() == "sd_copy":
+        if apply_mode == "sd_copy":
             say("Готово. Установите патч-NSP через DBI и запустите его 1 раз — файлы скопируются на SD с заменой, затем запустится игра.")
         else:
             say("Готово. Установите патч-NSP через DBI. Запускайте этот патч-титул — он подменит выбранные файлы через RomFS (overlayFirst) и запустит игру.")

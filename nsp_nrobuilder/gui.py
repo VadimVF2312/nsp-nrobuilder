@@ -11,7 +11,7 @@ import traceback
 from pathlib import Path
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from PIL import Image, ImageTk
@@ -25,6 +25,15 @@ from .keys import find_keys_file
 from .patch import PatchOptions, inspect_nsp, patch_nsp
 from .paths import DEFAULT_OUT_DIR, find_lz_exe
 from .port import PortInfo, scan_port
+from .switch_paths import (
+    join_sd_path,
+    layeredfs_payload_rel,
+    layeredfs_romfs_rel,
+    normalize_sd_rel_path,
+    normalize_switch_target,
+    normalize_title_id,
+    switch_game_rel,
+)
 from .updater import ApplyResult, UpdatePlan, check_for_updates, download_and_apply_latest
 from .util import human_size, open_path_in_explorer
 
@@ -251,8 +260,9 @@ class MainWindow(tk.Tk):
         ttk.Label(
             patch_sec,
             text=(
-                "Пересобрать исходный NSP с заменой выбранных файлов (установится поверх уже установленного, "
-                "Title ID сохраняется) или собрать отдельный патч-NSP: RomFS-оверлей / копирование на SD."
+                "LayeredFS — обновить файлы уже установленного NSP через SD/atmosphere/contents/<TitleID>/romfs "
+                "(исходный .nsp и ключи не нужны, копирование на Switch по MTP через RomFS Explorer). "
+                "Запасной вариант — пересобрать исходный NSP (install-over); также доступны отдельные патч-титулы."
             ),
             foreground=MUTED,
             wraplength=860,
@@ -731,7 +741,16 @@ class MainWindow(tk.Tk):
                     "Данные порта уже внутри NSP и читаются из него напрямую — устанавливать нужно "
                     "только NSP; копировать switch вручную не требуется (на SD пойдут только сейвы и записи игры)."
                 )
-        MtpDialog(self, initial_nsp=nsp, initial_switch=switch_dir, hint=hint)
+        explore_tid = self.result.title_id if self.result else self.var_tid.get().strip()
+        explore_target = (self.port.port_name or "").strip() if self.port else ""
+        MtpDialog(
+            self,
+            initial_nsp=nsp,
+            initial_switch=switch_dir,
+            hint=hint,
+            explore_title_id=explore_tid,
+            explore_target=explore_target,
+        )
 
     def _open_patch_dialog(self) -> None:
         initial_nsp = self.result.nsp_path if self.result else None
@@ -742,7 +761,14 @@ class MainWindow(tk.Tk):
         keys = self.var_keys.get().strip() or None
         default_target = (self.port.port_name or "").strip() if self.port else ""
         initial_base = self.result.nsp_path if self.result else None
-        PatchPackDialog(self, keys_path=keys, default_target=default_target, initial_base_nsp=initial_base)
+        default_tid = (self.result.title_id if self.result else self.var_tid.get().strip()) or ""
+        PatchPackDialog(
+            self,
+            keys_path=keys,
+            default_target=default_target,
+            initial_base_nsp=initial_base,
+            default_title_id=default_tid,
+        )
 
     def _open_update_dialog(self) -> None:
         UpdateDialog(self)
@@ -764,9 +790,14 @@ class MtpDialog(tk.Toplevel):
         initial_nsp: Path | None = None,
         initial_switch: Path | None = None,
         hint: str = "",
+        initial_sd_tree: Path | None = None,
+        initial_tab: str = "main",
+        explore_title_id: str = "",
+        explore_target: str = "",
+        explore_path: str = "",
     ) -> None:
         super().__init__(parent)
-        self.title("Отправка на Switch через DBI (MTP)")
+        self.title("Отправка на Switch через DBI (MTP) — RomFS Explorer")
         self.transient(parent)
 
         self._queue: queue.Queue = queue.Queue()
@@ -774,44 +805,69 @@ class MtpDialog(tk.Toplevel):
         self._busy = False
         self.devices: list[mtp_mod.MtpDevice] = []
         self.parent_window = parent
+        self._explore_entries: list[mtp_mod.MtpEntry] = []
+        self._explore_by_iid: dict[str, mtp_mod.MtpEntry] = {}
+        self._explore_rel = ""
+        self._explore_loaded = False
+        self._explore_auto_pending = False
+        self._explore_auto_create = bool(explore_title_id.strip())
+        self._action_widgets: list[tk.Widget] = []
 
         self.var_device = tk.StringVar()
         self.var_storages = tk.StringVar(value="Поиск устройств…")
         self.var_nsp = tk.StringVar(value=str(initial_nsp) if initial_nsp else "")
-        self.var_switch = tk.StringVar(value=str(initial_switch) if initial_switch else "")
+        tree_init = initial_sd_tree or initial_switch
+        self.var_tree = tk.StringVar(value=str(tree_init) if tree_init else "")
         self.var_target = tk.StringVar(value="sd")
         self.var_skip = tk.BooleanVar(value=True)
         self.var_progress = tk.DoubleVar(value=0.0)
         self.var_status = tk.StringVar(value="Готово к работе")
+        self.var_explore_path = tk.StringVar(value=explore_path or "")
+        self.var_explore_tid = tk.StringVar(value=explore_title_id or "")
+        self.var_explore_target = tk.StringVar(value=explore_target or "")
+        if explore_title_id.strip():
+            try:
+                self.var_explore_path.set(layeredfs_romfs_rel(explore_title_id.strip()))
+            except ToolError:
+                pass
 
         self._build_ui(hint)
+        if initial_tab == "explorer":
+            self.notebook.select(self.tab_explorer)
+            self._explore_auto_pending = True
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.update_idletasks()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        req_w, req_h = self.winfo_reqwidth(), self.winfo_reqheight()
-        w = min(max(req_w + 12, 760), sw - 60)
-        h = min(max(req_h + 12, 560), sh - 90)
+        w = min(max(self.winfo_reqwidth() + 12, 980), sw - 60)
+        h = min(max(self.winfo_reqheight() + 12, 720), sh - 90)
         px, py = parent.winfo_rootx(), parent.winfo_rooty()
         x = min(max(0, px + 40), max(0, sw - w - 30))
         y = min(max(0, py + 30), max(0, sh - h - 60))
         self.geometry(f"{w}x{h}+{x}+{y}")
-        self.minsize(min(680, w), min(500, h))
+        self.minsize(min(820, w), min(620, h))
         self.after(60, self._poll)
         self._refresh_devices()
+
+    # ---- ui
+
+    def _register_action(self, widget: tk.Widget) -> tk.Widget:
+        self._action_widgets.append(widget)
+        return widget
 
     def _build_ui(self, hint: str) -> None:
         outer = ttk.Frame(self, padding=(8, 6))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(4, weight=1)
+        outer.rowconfigure(2, weight=1)
 
         ttk.Label(
             outer,
             text=(
                 "На Switch запустите DBI → «Run MTP responder» и подключите USB-кабель. "
-                "Установка идёт на консоли: следите за экраном Switch и не отключайте кабель до завершения."
+                "Установка идёт на консоли: следите за экраном Switch и не отключайте кабель до завершения. "
+                "Во вкладке RomFS Explorer можно добавлять, заменять и удалять файлы прямо на SD-карте Switch."
             ),
-            wraplength=770, foreground=ACCENT, justify="left",
+            wraplength=930, foreground=ACCENT, justify="left",
         ).grid(row=0, column=0, sticky="w")
 
         # устройство
@@ -821,15 +877,46 @@ class MtpDialog(tk.Toplevel):
         ttk.Label(dev, text="Устройство:").grid(row=0, column=0, sticky="w")
         self.cmb_device = ttk.Combobox(dev, textvariable=self.var_device, state="readonly")
         self.cmb_device.grid(row=0, column=1, sticky="ew", padx=(4, 4))
-        self.cmb_device.bind("<<ComboboxSelected>>", lambda e: self._update_storage_text())
-        ttk.Button(dev, text="Обновить", command=self._refresh_devices).grid(row=0, column=2)
-        ttk.Label(dev, textvariable=self.var_storages, foreground="#444444", wraplength=760, justify="left").grid(
+        self.cmb_device.bind("<<ComboboxSelected>>", lambda e: self._on_device_selected())
+        self.btn_refresh_dev = ttk.Button(dev, text="Обновить", command=self._refresh_devices)
+        self.btn_refresh_dev.grid(row=0, column=2)
+        ttk.Label(dev, textvariable=self.var_storages, foreground="#444444", wraplength=920, justify="left").grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(4, 0)
         )
 
-        # установка NSP
-        inst = ttk.LabelFrame(outer, text="Установить NSP (файл уйдёт в DBI как задача установки)", padding=6)
-        inst.grid(row=2, column=0, sticky="ew", pady=(5, 0))
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.grid(row=2, column=0, sticky="nsew", pady=(5, 0))
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.tab_main = ttk.Frame(self.notebook, padding=6)
+        self.tab_explorer = ttk.Frame(self.notebook, padding=6)
+        self.notebook.add(self.tab_main, text="Установка NSP и копирование на SD")
+        self.notebook.add(self.tab_explorer, text="RomFS Explorer (SD-карта)")
+        self._build_main_tab(hint)
+        self._build_explorer_tab()
+
+        # прогресс и журнал
+        bottom = ttk.Frame(outer)
+        bottom.grid(row=3, column=0, sticky="nsew", pady=(5, 0))
+        bottom.columnconfigure(0, weight=1)
+        bottom.rowconfigure(2, weight=1)
+        self.progress = ttk.Progressbar(bottom, variable=self.var_progress, maximum=1.0)
+        self.progress.grid(row=0, column=0, sticky="ew")
+        ttk.Label(bottom, textvariable=self.var_status).grid(row=1, column=0, sticky="w", pady=(2, 3))
+        self.txt_log = ScrolledText(bottom, height=4, state="disabled", wrap="word", font=("Consolas", 9))
+        self.txt_log.grid(row=2, column=0, sticky="nsew")
+
+        btns = ttk.Frame(outer)
+        btns.grid(row=4, column=0, sticky="e", pady=(5, 0))
+        self.btn_close = ttk.Button(btns, text="Закрыть", command=self._on_close)
+        self.btn_close.grid(row=0, column=0)
+        self._action_widgets.append(self.btn_close)
+
+    def _build_main_tab(self, hint: str) -> None:
+        tab = self.tab_main
+        tab.columnconfigure(0, weight=1)
+
+        inst = ttk.LabelFrame(tab, text="Установить NSP (файл уйдёт в DBI как задача установки)", padding=6)
+        inst.grid(row=0, column=0, sticky="ew")
         inst.columnconfigure(1, weight=1)
         ttk.Label(inst, text="NSP:").grid(row=0, column=0, sticky="w")
         ttk.Entry(inst, textvariable=self.var_nsp).grid(row=0, column=1, sticky="ew", padx=(4, 4))
@@ -840,44 +927,135 @@ class MtpDialog(tk.Toplevel):
         ttk.Label(tgt, text="Куда:").grid(row=0, column=0, sticky="w")
         ttk.Radiobutton(tgt, text="SD Card install (SD)", variable=self.var_target, value="sd").grid(row=0, column=1, padx=(4, 10))
         ttk.Radiobutton(tgt, text="NAND install (внутр. память)", variable=self.var_target, value="nand").grid(row=0, column=2)
-        self.btn_install = ttk.Button(tgt, text="Установить NSP через DBI", command=self._start_install)
+        self.btn_install = self._register_action(
+            ttk.Button(tgt, text="Установить NSP через DBI", command=self._start_install)
+        )
         self.btn_install.grid(row=0, column=3, sticky="e")
 
-        # копирование switch
-        sd = ttk.LabelFrame(outer, text="Скопировать данные порта на SD-карту (папка switch)", padding=6)
-        sd.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+        sd = ttk.LabelFrame(
+            tab,
+            text="Скопировать данные на SD-карту (switch/, SD-дерево LayeredFS или папка результата)",
+            padding=6,
+        )
+        sd.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         sd.columnconfigure(1, weight=1)
-        ttk.Label(sd, text="Папка switch:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(sd, textvariable=self.var_switch).grid(row=0, column=1, sticky="ew", padx=(4, 4))
-        ttk.Button(sd, text="Обзор…", command=self._browse_switch).grid(row=0, column=2)
+        ttk.Label(sd, text="Папка/дерево:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(sd, textvariable=self.var_tree).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Button(sd, text="Обзор…", command=self._browse_tree).grid(row=0, column=2)
         sd_row = ttk.Frame(sd)
         sd_row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
         sd_row.columnconfigure(2, weight=1)
-        self.btn_copy = ttk.Button(sd_row, text="Скопировать switch на SD", command=self._start_copy_sd)
+        self.btn_copy = self._register_action(
+            ttk.Button(sd_row, text="Скопировать на SD", command=self._start_copy_sd)
+        )
         self.btn_copy.grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(
             sd_row, text="Пропускать файлы, уже лежащие на SD с тем же размером", variable=self.var_skip,
         ).grid(row=0, column=1, sticky="w", padx=(10, 0))
+        ttk.Label(
+            sd,
+            text=(
+                "Поддерживается папка switch/, папка SD/ (в том числе результат LayeredFS с "
+                "atmosphere/contents/...), папка atmosphere/ или папка результата сборки. "
+                "Для LayeredFS-результата содержимое SD копируется в корень карты (sdmc:/)."
+            ),
+            foreground=MUTED, wraplength=900, justify="left",
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
         if hint:
-            ttk.Label(sd, text=hint, foreground="#a05a00", wraplength=760, justify="left").grid(
-                row=2, column=0, columnspan=3, sticky="w", pady=(4, 0)
+            ttk.Label(sd, text=hint, foreground="#a05a00", wraplength=900, justify="left").grid(
+                row=3, column=0, columnspan=3, sticky="w", pady=(4, 0)
             )
 
-        # прогресс и журнал (растягиваются)
-        bottom = ttk.Frame(outer)
-        bottom.grid(row=4, column=0, sticky="nsew", pady=(5, 0))
-        bottom.columnconfigure(0, weight=1)
-        bottom.rowconfigure(2, weight=1)
-        self.progress = ttk.Progressbar(bottom, variable=self.var_progress, maximum=1.0)
-        self.progress.grid(row=0, column=0, sticky="ew")
-        ttk.Label(bottom, textvariable=self.var_status).grid(row=1, column=0, sticky="w", pady=(2, 3))
-        self.txt_log = ScrolledText(bottom, height=5, state="disabled", wrap="word", font=("Consolas", 9))
-        self.txt_log.grid(row=2, column=0, sticky="nsew")
+    def _build_explorer_tab(self) -> None:
+        tab = self.tab_explorer
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(4, weight=1)
 
-        btns = ttk.Frame(outer)
-        btns.grid(row=5, column=0, sticky="e", pady=(5, 0))
-        self.btn_close = ttk.Button(btns, text="Закрыть", command=self._on_close)
-        self.btn_close.grid(row=0, column=0)
+        ttk.Label(
+            tab,
+            text=(
+                "Файлы на SD-карте Switch (хранилище DBI «SD Card»). Здесь можно заменять, добавлять и удалять "
+                "файлы установленной игры через Atmosphere LayeredFS: atmosphere/contents/<TitleID>/romfs/..."
+            ),
+            foreground=ACCENT, wraplength=900, justify="left",
+        ).grid(row=0, column=0, sticky="w")
+
+        nav = ttk.Frame(tab)
+        nav.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        nav.columnconfigure(1, weight=1)
+        ttk.Label(nav, text="SD:/").grid(row=0, column=0, sticky="w")
+        self.entry_explore_path = ttk.Entry(nav, textvariable=self.var_explore_path)
+        self.entry_explore_path.grid(row=0, column=1, sticky="ew", padx=(2, 4))
+        self.entry_explore_path.bind("<Return>", lambda e: self._explore_open())
+        self._register_action(ttk.Button(nav, text="Открыть", command=self._explore_open)).grid(row=0, column=2, padx=(0, 2))
+        self._register_action(ttk.Button(nav, text="Вверх", command=self._explore_up)).grid(row=0, column=3, padx=(0, 2))
+        self._register_action(ttk.Button(nav, text="Обновить", command=self._explore_refresh)).grid(row=0, column=4)
+
+        shortcuts = ttk.LabelFrame(tab, text="Быстрый переход", padding=5)
+        shortcuts.grid(row=2, column=0, sticky="ew", pady=(5, 0))
+        shortcuts.columnconfigure(1, weight=1)
+        ttk.Label(shortcuts, text="Title ID установленной игры:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(shortcuts, textvariable=self.var_explore_tid, width=24).grid(row=0, column=1, sticky="w", padx=(4, 4))
+        self._register_action(
+            ttk.Button(shortcuts, text="RomFS LayeredFS →", command=self._explore_goto_layeredfs)
+        ).grid(row=0, column=2, sticky="w")
+        ttk.Label(shortcuts, text="Папка игры на SD:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Entry(shortcuts, textvariable=self.var_explore_target, width=24).grid(
+            row=1, column=1, sticky="w", padx=(4, 4), pady=(4, 0)
+        )
+        self._register_action(
+            ttk.Button(shortcuts, text="switch/<игра> →", command=self._explore_goto_switch)
+        ).grid(row=1, column=2, sticky="w", pady=(4, 0))
+        ttk.Label(
+            shortcuts,
+            text="Файлы патча для загрузчика nsp-nrobuilder:\n(atmosphere/contents/<TitleID>/romfs/payload/switch/<игра>)",
+            foreground=MUTED,
+        ).grid(row=2, column=0, sticky="w", pady=(4, 0))
+        self._register_action(
+            ttk.Button(shortcuts, text="payload/switch/<игра> →", command=self._explore_goto_payload)
+        ).grid(row=2, column=1, columnspan=2, sticky="w", padx=(4, 4), pady=(4, 0))
+
+        toolbar = ttk.Frame(tab)
+        toolbar.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+        self._register_action(
+            ttk.Button(toolbar, text="Загрузить файл…", command=self._explore_upload_files)
+        ).pack(side="left")
+        self._register_action(
+            ttk.Button(toolbar, text="Загрузить папку…", command=self._explore_upload_dir)
+        ).pack(side="left", padx=(4, 0))
+        self._register_action(
+            ttk.Button(toolbar, text="Создать папку…", command=self._explore_mkdir)
+        ).pack(side="left", padx=(4, 0))
+        self._register_action(
+            ttk.Button(toolbar, text="Скачать…", command=self._explore_download)
+        ).pack(side="left", padx=(4, 0))
+        self._register_action(
+            ttk.Button(toolbar, text="Удалить", command=self._explore_delete)
+        ).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            toolbar,
+            text="Загрузка заменяет файлы с тем же именем. Удаление в atmosphere/contents/… убирает "
+                 "переопределение LayeredFS (оригинал из NSP возвращается).",
+            foreground="#a05a00", wraplength=360, justify="left",
+        ).pack(side="left", padx=(10, 0))
+
+        tree_frame = ttk.Frame(tab)
+        tree_frame.grid(row=4, column=0, sticky="nsew", pady=(5, 0))
+        tree_frame.columnconfigure(0, weight=1)
+        tree_frame.rowconfigure(0, weight=1)
+        cols = ("name", "type", "size")
+        self.tree_explore = ttk.Treeview(tree_frame, columns=cols, show="headings", height=11, selectmode="extended")
+        self.tree_explore.heading("name", text="Имя")
+        self.tree_explore.heading("type", text="Тип")
+        self.tree_explore.heading("size", text="Размер")
+        self.tree_explore.column("name", width=480, anchor="w")
+        self.tree_explore.column("type", width=90, anchor="center")
+        self.tree_explore.column("size", width=110, anchor="e")
+        ysb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree_explore.yview)
+        self.tree_explore.configure(yscrollcommand=ysb.set)
+        self.tree_explore.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.tree_explore.bind("<Double-1>", self._explore_double_click)
 
     # ---- log/progress
 
@@ -895,10 +1073,13 @@ class MtpDialog(tk.Toplevel):
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         state = "disabled" if busy else "normal"
+        for w in self._action_widgets:
+            try:
+                w.configure(state=state)
+            except (tk.TclError, AttributeError):
+                pass
         try:
-            self.btn_install.configure(state=state)
-            self.btn_copy.configure(state=state)
-            self.btn_close.configure(state=state)
+            self.configure(cursor="watch" if busy else "")
         except tk.TclError:
             pass
 
@@ -932,11 +1113,17 @@ class MtpDialog(tk.Toplevel):
                 self.var_device.set(chosen.name)
             self._update_storage_text()
             self._log("Найдены MTP-устройства: " + ", ".join(names))
+            if self._explore_auto_pending:
+                self._explore_auto_pending = False
+                self._explore_refresh(create_if_missing=self._explore_auto_create)
+            elif self.notebook.index(self.notebook.select()) == 1 and not self._explore_loaded:
+                self._explore_refresh()
         else:
             self.var_device.set("")
             self.var_storages.set(
                 "MTP-устройства не найдены. Запустите на Switch DBI → «Run MTP responder» и подключите USB-кабель."
             )
+            self._explore_auto_pending = False
             self._log("MTP-устройства не найдены.")
 
     def _current_device(self) -> mtp_mod.MtpDevice | None:
@@ -945,6 +1132,10 @@ class MtpDialog(tk.Toplevel):
             if d.name == name:
                 return d
         return None
+
+    def _on_device_selected(self) -> None:
+        self._update_storage_text()
+        self._explore_loaded = False
 
     def _update_storage_text(self) -> None:
         dev = self._current_device()
@@ -960,6 +1151,27 @@ class MtpDialog(tk.Toplevel):
             parts.append(f"{s.display_name} [{s.kind}{free}]")
         self.var_storages.set(f"{dev.name}: " + "; ".join(parts))
 
+    def _on_tab_changed(self, _event=None) -> None:
+        try:
+            if self.notebook.index(self.notebook.select()) != 1:
+                return
+        except tk.TclError:
+            return
+        if self._busy or self._explore_loaded or not self.var_device.get():
+            return
+        self._explore_auto_pending = False
+        self._explore_refresh()
+
+    def _require_device_for_action(self) -> str | None:
+        if not self.var_device.get():
+            messagebox.showwarning(
+                "MTP",
+                "Switch не найден. Запустите на консоли DBI → «Run MTP responder» и нажмите «Обновить».",
+                parent=self,
+            )
+            return None
+        return self.var_device.get()
+
     # ---- browse
 
     def _browse_nsp(self) -> None:
@@ -971,13 +1183,13 @@ class MtpDialog(tk.Toplevel):
         if p:
             self.var_nsp.set(p)
 
-    def _browse_switch(self) -> None:
-        init = self.var_switch.get().strip()
+    def _browse_tree(self) -> None:
+        init = self.var_tree.get().strip()
         if init and not Path(init).is_dir():
             init = str(Path(init).parent)
-        p = filedialog.askdirectory(parent=self, title="Выберите папку switch", initialdir=init or None)
+        p = filedialog.askdirectory(parent=self, title="Выберите папку switch/ или SD-дерево", initialdir=init or None)
         if p:
-            self.var_switch.set(p)
+            self.var_tree.set(p)
 
     # ---- install
 
@@ -991,12 +1203,7 @@ class MtpDialog(tk.Toplevel):
         if not Path(nsp).is_file():
             messagebox.showerror("MTP", f"Файл NSP не найден:\n{nsp}", parent=self)
             return
-        if not self.var_device.get():
-            messagebox.showwarning(
-                "MTP",
-                "Switch не найден. Запустите на консоли DBI → «Run MTP responder» и нажмите «Обновить».",
-                parent=self,
-            )
+        if not self._require_device_for_action():
             return
         device_name = self.var_device.get()
         target = self.var_target.get()
@@ -1036,29 +1243,28 @@ class MtpDialog(tk.Toplevel):
     def _start_copy_sd(self) -> None:
         if self._busy:
             return
-        raw = self.var_switch.get().strip().strip('"')
+        raw = self.var_tree.get().strip().strip('"')
         if not raw:
-            messagebox.showwarning("MTP", "Укажите папку switch для копирования на SD.", parent=self)
+            messagebox.showwarning("MTP", "Укажите папку switch/ или SD-дерево для копирования на SD.", parent=self)
             return
         p = Path(raw)
         if not p.is_dir():
             messagebox.showerror("MTP", f"Папка не найдена:\n{p}", parent=self)
             return
-        if not (p.name.lower() == "switch") and (p / "switch").is_dir():
-            p = p / "switch"
-        if not self.var_device.get():
-            messagebox.showwarning(
-                "MTP",
-                "Switch не найден. Запустите на консоли DBI → «Run MTP responder» и нажмите «Обновить».",
-                parent=self,
-            )
+        try:
+            local_root, prefix = mtp_mod.resolve_sd_copy_source(p)
+        except ToolError as exc:
+            messagebox.showerror("MTP", str(exc), parent=self)
             return
-        device_name = self.var_device.get()
+        device_name = self._require_device_for_action()
+        if not device_name:
+            return
         skip = bool(self.var_skip.get())
+        where = prefix.strip("/") or "(корень SD)"
         self._set_busy(True)
         self.var_progress.set(0.0)
         self.var_status.set("Копирование данных на SD…")
-        self._log(f"Копирование {p} → {device_name} / SD Card / switch (пофайлово)")
+        self._log(f"Копирование {local_root} → {device_name} / SD Card / {where} (пофайлово)")
 
         def progress(done: int, total: int, name: str) -> None:
             self._queue.put(("copy_progress", done, total, name))
@@ -1066,8 +1272,8 @@ class MtpDialog(tk.Toplevel):
         def worker() -> None:
             try:
                 with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
-                    stats = ses.copy_switch_tree(
-                        p, device_name=device_name, remote_prefix="switch",
+                    stats = ses.copy_sd_tree(
+                        local_root, device_name=device_name, remote_prefix=prefix,
                         skip_same_size=skip, progress=progress,
                     )
                 self._queue.put(("copy_done", stats))
@@ -1081,6 +1287,7 @@ class MtpDialog(tk.Toplevel):
     def _on_copy_done(self, stats: dict) -> None:
         self._set_busy(False)
         self.var_progress.set(1.0)
+        self._explore_loaded = False
         msg = (
             f"Копирование завершено: файлов {stats['total']}, скопировано {stats['copied']}, "
             f"пропущено (уже были с тем же размером) {stats['skipped']}."
@@ -1092,6 +1299,373 @@ class MtpDialog(tk.Toplevel):
             msg + "\n\nТеперь можно запустить игру из меню Switch (NSP должен быть установлен).",
             parent=self,
         )
+        try:
+            on_explorer = self.notebook.index(self.notebook.select()) == 1
+        except tk.TclError:
+            on_explorer = False
+        if on_explorer:
+            self._explore_refresh()
+
+    # ---- RomFS Explorer
+
+    def _populate_explorer(self, entries: list[mtp_mod.MtpEntry]) -> None:
+        self._explore_entries = list(entries)
+        self._explore_by_iid = {}
+        try:
+            for iid in self.tree_explore.get_children():
+                self.tree_explore.delete(iid)
+        except tk.TclError:
+            return
+        for idx, entry in enumerate(entries):
+            iid = f"e{idx}"
+            self._explore_by_iid[iid] = entry
+            size_text = "" if entry.is_dir else (human_size(entry.size) if entry.size is not None else "?")
+            name_text = entry.name + ("/" if entry.is_dir else "")
+            self.tree_explore.insert(
+                "", "end", iid=iid,
+                values=(name_text, "папка" if entry.is_dir else "файл", size_text),
+            )
+
+    def _explore_selected_entries(self) -> list[mtp_mod.MtpEntry]:
+        result: list[mtp_mod.MtpEntry] = []
+        for iid in self.tree_explore.selection():
+            entry = self._explore_by_iid.get(iid)
+            if entry is not None:
+                result.append(entry)
+        return result
+
+    def _explore_set_and_open(self, path: str, *, create_if_missing: bool = False) -> None:
+        try:
+            norm = normalize_sd_rel_path(path, allow_empty=True)
+        except ToolError as exc:
+            messagebox.showerror("RomFS Explorer", str(exc), parent=self)
+            return
+        self.var_explore_path.set(norm)
+        self._explore_refresh(create_if_missing=create_if_missing)
+
+    def _explore_open(self) -> None:
+        if self._busy:
+            return
+        self._explore_set_and_open(self.var_explore_path.get(), create_if_missing=False)
+
+    def _explore_up(self) -> None:
+        if self._busy or not self._explore_rel:
+            return
+        parent = self._explore_rel.rsplit("/", 1)[0] if "/" in self._explore_rel else ""
+        self.var_explore_path.set(parent)
+        self._explore_refresh()
+
+    def _explore_goto_layeredfs(self) -> None:
+        if self._busy:
+            return
+        try:
+            tid = normalize_title_id(self.var_explore_tid.get())
+            rel = layeredfs_romfs_rel(tid)
+        except ToolError as exc:
+            messagebox.showerror("RomFS Explorer", str(exc), parent=self)
+            return
+        self.var_explore_tid.set(tid)
+        self._explore_set_and_open(rel, create_if_missing=True)
+
+    def _explore_goto_switch(self) -> None:
+        if self._busy:
+            return
+        try:
+            target = normalize_switch_target(self.var_explore_target.get())
+            rel = switch_game_rel(target)
+        except ToolError as exc:
+            messagebox.showerror("RomFS Explorer", str(exc), parent=self)
+            return
+        self.var_explore_target.set(target)
+        self._explore_set_and_open(rel, create_if_missing=False)
+
+    def _explore_goto_payload(self) -> None:
+        if self._busy:
+            return
+        try:
+            tid = normalize_title_id(self.var_explore_tid.get())
+            target = normalize_switch_target(self.var_explore_target.get())
+            rel = layeredfs_payload_rel(tid, target)
+        except ToolError as exc:
+            messagebox.showerror(
+                "RomFS Explorer",
+                str(exc) + "\n\nНужны Title ID установленной игры и папка игры на SD.",
+                parent=self,
+            )
+            return
+        self.var_explore_tid.set(tid)
+        self.var_explore_target.set(target)
+        self._explore_set_and_open(rel, create_if_missing=True)
+
+    def _explore_refresh(self, *, create_if_missing: bool = False) -> None:
+        if self._busy:
+            return
+        try:
+            path = normalize_sd_rel_path(self.var_explore_path.get(), allow_empty=True)
+        except ToolError as exc:
+            messagebox.showerror("RomFS Explorer", str(exc), parent=self)
+            return
+        device_name = self._require_device_for_action()
+        if not device_name:
+            return
+        self.var_explore_path.set(path)
+        self._set_busy(True)
+        self.var_progress.set(0.0)
+        self.var_status.set(f"Чтение SD:/{path}…")
+
+        def worker() -> None:
+            try:
+                with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
+                    if create_if_missing and path:
+                        ses.create_dir(path, exist_ok=True, device_name=device_name)
+                    entries = ses.list_dir(path, device_name=device_name)
+                self._queue.put(("explore_listed", path, entries, None))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-explorer-list", daemon=True).start()
+
+    def _on_explore_listed(self, path: str, entries: list[mtp_mod.MtpEntry], summary: str | None) -> None:
+        self._set_busy(False)
+        self._explore_rel = path
+        self._explore_loaded = True
+        self.var_explore_path.set(path)
+        self._populate_explorer(entries)
+        folders = sum(1 for e in entries if e.is_dir)
+        files = len(entries) - folders
+        msg = summary or f"SD:/{path}: папок {folders}, файлов {files}"
+        self.var_status.set(msg)
+        if summary:
+            self._log(summary)
+
+    def _explore_double_click(self, _event=None) -> None:
+        selection = self.tree_explore.selection()
+        if not selection:
+            return
+        entry = self._explore_by_iid.get(selection[0])
+        if entry is not None and entry.is_dir:
+            self._explore_set_and_open(entry.rel_path)
+
+    def _explore_upload_files(self) -> None:
+        if self._busy:
+            return
+        if not self._explore_loaded:
+            messagebox.showwarning("RomFS Explorer", "Сначала откройте папку на SD-карте.", parent=self)
+            return
+        paths = filedialog.askopenfilenames(parent=self, title="Выберите файл(ы) для загрузки на Switch")
+        if not paths:
+            return
+        device_name = self._require_device_for_action()
+        if not device_name:
+            return
+        target = self._explore_rel
+        files = [Path(p) for p in paths]
+        self._set_busy(True)
+        self.var_progress.set(0.0)
+        self.var_status.set(f"Загрузка файлов в SD:/{target}…")
+        self._log(f"Загрузка на SD:/{target}: " + ", ".join(f.name for f in files))
+
+        def worker() -> None:
+            try:
+                with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
+                    for i, fp in enumerate(files, start=1):
+                        self._queue.put(("explore_progress", i - 1, len(files), fp.name))
+                        status, detail = ses.send_file(
+                            fp, device_name=device_name, kind="SD_CARD", rel_dir=target,
+                            name=fp.name, overwrite=True, verify=True,
+                        )
+                        self._queue.put(("log", f"  {fp.name}: {status} ({detail})"))
+                        self._queue.put(("explore_progress", i, len(files), fp.name))
+                    entries = ses.list_dir(target, device_name=device_name)
+                self._queue.put((
+                    "explore_listed", target, entries,
+                    f"Загружено файлов: {len(files)} → SD:/{target}",
+                ))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-explorer-upload-files", daemon=True).start()
+
+    def _explore_upload_dir(self) -> None:
+        if self._busy:
+            return
+        if not self._explore_loaded:
+            messagebox.showwarning("RomFS Explorer", "Сначала откройте папку на SD-карте.", parent=self)
+            return
+        src = filedialog.askdirectory(parent=self, title="Выберите локальную папку для загрузки на Switch")
+        if not src:
+            return
+        device_name = self._require_device_for_action()
+        if not device_name:
+            return
+        target = self._explore_rel
+        local = Path(src)
+        self._set_busy(True)
+        self.var_progress.set(0.0)
+        self.var_status.set(f"Загрузка папки в SD:/{target}…")
+        self._log(f"Загрузка папки {local} → SD:/{target}")
+
+        def progress(done: int, total: int, name: str) -> None:
+            self._queue.put(("explore_progress", done, total, name))
+
+        def worker() -> None:
+            try:
+                with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
+                    stats = ses.copy_sd_tree(
+                        local, device_name=device_name, remote_prefix=target,
+                        skip_same_size=False, progress=progress,
+                    )
+                    entries = ses.list_dir(target, device_name=device_name)
+                summary = f"Загружено файлов: {stats['copied']} → SD:/{target}"
+                self._queue.put(("explore_listed", target, entries, summary))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-explorer-upload-dir", daemon=True).start()
+
+    def _explore_mkdir(self) -> None:
+        if self._busy:
+            return
+        if not self._explore_loaded:
+            messagebox.showwarning("RomFS Explorer", "Сначала откройте папку на SD-карте.", parent=self)
+            return
+        target = self._explore_rel
+        name = simpledialog.askstring(
+            "RomFS Explorer",
+            f"Имя новой папки внутри SD:/{target}\n(можно указать вложенный путь, например payload/switch/clx):",
+            parent=self,
+        )
+        if not name or not name.strip():
+            return
+        raw = name.strip()
+        try:
+            if raw.startswith(("/", "\\")) or raw.lower().startswith("sdmc:"):
+                rel = normalize_sd_rel_path(raw)
+            else:
+                rel = join_sd_path(target, normalize_sd_rel_path(raw))
+        except ToolError as exc:
+            messagebox.showerror("RomFS Explorer", str(exc), parent=self)
+            return
+        device_name = self._require_device_for_action()
+        if not device_name:
+            return
+        self._set_busy(True)
+        self.var_status.set(f"Создание папки SD:/{rel}…")
+
+        def worker() -> None:
+            try:
+                with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
+                    created = ses.create_dir(rel, exist_ok=False, device_name=device_name)
+                    entries = ses.list_dir(target, device_name=device_name)
+                self._queue.put(("explore_listed", target, entries, f"Создана папка: SD:/{created}"))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-explorer-mkdir", daemon=True).start()
+
+    def _explore_delete(self) -> None:
+        if self._busy:
+            return
+        entries = self._explore_selected_entries()
+        if not entries:
+            messagebox.showinfo("RomFS Explorer", "Выберите файл или папку в списке.", parent=self)
+            return
+        device_name = self._require_device_for_action()
+        if not device_name:
+            return
+        target = self._explore_rel
+        listing = "\n".join(f"  SD:/{e.rel_path}{'/' if e.is_dir else ''}" for e in entries[:12])
+        if len(entries) > 12:
+            listing += f"\n  … и ещё {len(entries) - 12}"
+        warning = ""
+        if any(e.rel_path.lower().startswith("atmosphere/contents/") for e in entries):
+            warning = (
+                "\n\nВнимание: это область LayeredFS. Удаление убирает переопределение; "
+                "если файл встроен в установленный NSP, игра снова увидит оригинал из NSP "
+                "(сам файл внутри NSP не удаляется)."
+            )
+        if not messagebox.askyesno(
+            "Удаление на SD",
+            "Удалить выбранное?\n\n" + listing + warning + "\n\nПапки удаляются со всем содержимым.",
+            parent=self,
+            icon="warning",
+        ):
+            return
+        rels = [e.rel_path for e in entries]
+        self._set_busy(True)
+        self.var_progress.set(0.0)
+        self.var_status.set("Удаление на SD…")
+
+        def worker() -> None:
+            try:
+                with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
+                    for i, rel in enumerate(rels, start=1):
+                        self._queue.put(("explore_progress", i - 1, len(rels), rel))
+                        ses.delete_path(rel, recursive=True, device_name=device_name)
+                        self._queue.put(("log", f"Удалено: SD:/{rel}"))
+                        self._queue.put(("explore_progress", i, len(rels), rel))
+                    entries2 = ses.list_dir(target, device_name=device_name)
+                self._queue.put(("explore_listed", target, entries2, f"Удалено элементов: {len(rels)}"))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-explorer-delete", daemon=True).start()
+
+    def _explore_download(self) -> None:
+        if self._busy:
+            return
+        selected = self._explore_selected_entries()
+        files = [e for e in selected if not e.is_dir]
+        if not files:
+            messagebox.showinfo(
+                "RomFS Explorer",
+                "Выберите один или несколько файлов в списке (скачивание папок не поддерживается).",
+                parent=self,
+            )
+            return
+        dest_dir = filedialog.askdirectory(parent=self, title="Куда скачать выбранные файлы")
+        if not dest_dir:
+            return
+        device_name = self._require_device_for_action()
+        if not device_name:
+            return
+        self._set_busy(True)
+        self.var_progress.set(0.0)
+        self.var_status.set("Скачивание файлов с SD…")
+        self._log(f"Скачивание с SD: " + ", ".join(e.name for e in files))
+
+        def worker() -> None:
+            try:
+                with mtp_mod.MtpSession(log=lambda m: self._queue.put(("log", m))) as ses:
+                    for i, entry in enumerate(files, start=1):
+                        self._queue.put(("explore_progress", i - 1, len(files), entry.name))
+                        saved = ses.download_file(entry.rel_path, dest_dir, device_name=device_name)
+                        self._queue.put(("log", f"Скачано: SD:/{entry.rel_path} → {saved}"))
+                        self._queue.put(("explore_progress", i, len(files), entry.name))
+                self._queue.put(("explore_op_done", f"Скачано файлов: {len(files)} → {dest_dir}"))
+            except ToolError as exc:
+                self._queue.put(("error", str(exc)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=worker, name="nsp-explorer-download", daemon=True).start()
+
+    def _on_explore_op_done(self, message: str) -> None:
+        self._set_busy(False)
+        self.var_progress.set(1.0)
+        self.var_status.set(message)
+        self._log(message)
+        messagebox.showinfo("RomFS Explorer", message, parent=self)
 
     # ---- queue
 
@@ -1118,6 +1692,17 @@ class MtpDialog(tk.Toplevel):
                     except Exception:
                         pass
                     self.var_status.set(f"Копирование на SD: {done}/{total} — {name}")
+                elif kind == "explore_progress":
+                    done, total, name = item[1], item[2], item[3]
+                    try:
+                        self.var_progress.set(done / max(total, 1))
+                    except Exception:
+                        pass
+                    self.var_status.set(f"Операция с SD: {done}/{total} — {name}")
+                elif kind == "explore_listed":
+                    self._on_explore_listed(item[1], item[2], item[3])
+                elif kind == "explore_op_done":
+                    self._on_explore_op_done(item[1])
                 elif kind == "install_done":
                     self._on_install_done(item[1], item[2])
                 elif kind == "copy_done":
@@ -1732,9 +2317,10 @@ class PatchPackDialog(tk.Toplevel):
         keys_path: str | None = None,
         default_target: str = "",
         initial_base_nsp: Path | None = None,
+        default_title_id: str = "",
     ) -> None:
         super().__init__(parent)
-        self.title("Патч — установка поверх NSP / патч-NSP")
+        self.title("Патч — LayeredFS для установленного NSP / патч-NSP")
         self.transient(parent)
         self.parent_window = parent
         self._queue: queue.Queue = queue.Queue()
@@ -1742,21 +2328,23 @@ class PatchPackDialog(tk.Toplevel):
         self._busy = False
         self._items: list[tuple[str, str]] = []  # (local_path, rel_inside_target)
         self._target_hint = default_target
+        self._last_result: PatchPackResult | None = None
 
         self.var_base_nsp = tk.StringVar(value=str(initial_base_nsp) if initial_base_nsp else "")
         self.var_target = tk.StringVar(value=default_target)
         self.var_title = tk.StringVar(value=(f"{default_target} Patch" if default_target else ""))
         self.var_publisher = tk.StringVar(value="nsp-nrobuilder")
         self.var_version = tk.StringVar(value="1.0.0")
-        self.var_title_id = tk.StringVar()
+        self.var_title_id = tk.StringVar(value=default_title_id or "")
         self.var_next_nro = tk.StringVar(value="")
         self.var_keys = tk.StringVar(value=keys_path or (str(find_keys_file()) if find_keys_file() else ""))
         self.var_output = tk.StringVar(value=str(DEFAULT_OUT_DIR))
         self.var_icon = tk.StringVar()
         self.var_compress = tk.BooleanVar(value=True)
         self.var_keep_plain = tk.BooleanVar(value=False)
-        self.var_apply_mode = tk.StringVar(value=("install_over" if initial_base_nsp else "overlay"))
-        self.var_status = tk.StringVar(value="Добавьте файлы для замены и укажите исходный NSP или папку игры.")
+        # Основной режим для уже установленного NSP — LayeredFS (без исходного .nsp и ключей).
+        self.var_apply_mode = tk.StringVar(value="layeredfs")
+        self.var_status = tk.StringVar(value="Добавьте файлы для замены и укажите данные установленной игры.")
         self.var_progress = tk.DoubleVar(value=0.0)
 
         self._build_ui()
@@ -1767,32 +2355,33 @@ class PatchPackDialog(tk.Toplevel):
 
         self.update_idletasks()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w = min(max(self.winfo_reqwidth() + 20, 920), sw - 60)
-        h = min(max(self.winfo_reqheight() + 20, 700), sh - 80)
+        w = min(max(self.winfo_reqwidth() + 20, 960), sw - 60)
+        h = min(max(self.winfo_reqheight() + 20, 760), sh - 80)
         px, py = parent.winfo_rootx(), parent.winfo_rooty()
         self.geometry(f"{w}x{h}+{min(max(0, px + 30), max(0, sw - w - 20))}+{min(max(0, py + 20), max(0, sh - h - 40))}")
-        self.minsize(min(820, w), min(620, h))
+        self.minsize(min(860, w), min(640, h))
 
     def _build_ui(self) -> None:
         outer = ttk.Frame(self, padding=(8, 6))
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(3, weight=1)
-        outer.rowconfigure(7, weight=1)
+        outer.rowconfigure(6, weight=1)
 
         ttk.Label(
             outer,
             text=(
-                "Режим «поверх установленного NSP»: берёт исходный NSP, заменяет в нём выбранные файлы "
-                "(romfs/payload/switch/<папка>/...), обновляет загрузчик и повышает версию содержимого (content meta), "
-                "пересобирая полный NSP с тем же Title ID — установите его через DBI поверх уже установленной игры, файлы заменятся. "
-                "Также доступны отдельные патч-титулы: RomFS-оверлей и копирование на SD."
+                "Основной режим — LayeredFS: файлы для установленного NSP кладутся в "
+                "SD/atmosphere/contents/<TitleID>/romfs/payload/switch/<папка>/... — исходный .nsp и prod.keys не нужны. "
+                "Скопируйте SD-дерево на карту (RomFS Explorer по MTP или картридер) и перезапустите игру. "
+                "Запасной вариант — install-over (пересобрать исходный NSP), также доступны отдельные патч-титулы."
             ),
-            wraplength=860, foreground=ACCENT, justify="left",
+            wraplength=920, foreground=ACCENT, justify="left",
         ).grid(row=0, column=0, sticky="w")
 
-        base = ttk.LabelFrame(outer, text="Исходный NSP (для установки поверх уже установленного)", padding=6)
+        base = ttk.LabelFrame(outer, text="Исходный NSP", padding=6)
         base.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.base_frame = base
         base.columnconfigure(1, weight=1)
         ttk.Label(base, text="Исходный .nsp:").grid(row=0, column=0, sticky="w")
         self.entry_base_nsp = ttk.Entry(base, textvariable=self.var_base_nsp)
@@ -1801,11 +2390,11 @@ class PatchPackDialog(tk.Toplevel):
         self.btn_browse_base.grid(row=0, column=2)
         ttk.Label(
             base,
-            text="Тот NSP, который уже установлен на Switch (или из которого собран титул). Title ID/версия/иконка сохранятся.",
+            text="Для LayeredFS не нужен. Нужен только для запасного режима install-over (пересборка того же Title ID).",
             foreground=MUTED,
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        tgt = ttk.LabelFrame(outer, text="Игра на SD (куда применять патч)", padding=6)
+        tgt = ttk.LabelFrame(outer, text="Игра на SD и режим применения", padding=6)
         tgt.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         tgt.columnconfigure(1, weight=1)
         ttk.Label(tgt, text="Папка в sdmc:/switch/:").grid(row=0, column=0, sticky="w")
@@ -1814,41 +2403,51 @@ class PatchPackDialog(tk.Toplevel):
         self.lbl_target_hint = ttk.Label(tgt, text="например: clx  (или switch/clx)", foreground=MUTED)
         self.lbl_target_hint.grid(row=0, column=2, sticky="w")
         ttk.Label(tgt, text="Запустить NRO (цель):").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        ttk.Entry(tgt, textvariable=self.var_next_nro).grid(row=1, column=1, sticky="ew", padx=(4, 4), pady=(4, 0))
-        self.lbl_next_hint = ttk.Label(tgt, text="пусто = sdmc:/switch/<папка>/<папка>.nro (укажите точный NRO игры!)", foreground=MUTED)
+        self.entry_next_nro = ttk.Entry(tgt, textvariable=self.var_next_nro)
+        self.entry_next_nro.grid(row=1, column=1, sticky="ew", padx=(4, 4), pady=(4, 0))
+        self.lbl_next_hint = ttk.Label(tgt, text="", foreground=MUTED)
         self.lbl_next_hint.grid(row=1, column=2, sticky="w", pady=(4, 0))
 
         mode_row = ttk.Frame(tgt)
         mode_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Label(mode_row, text="Режим:").pack(side="left")
+        ttk.Label(mode_row, text="Режим:").grid(row=0, column=0, sticky="nw")
+        modes = ttk.Frame(mode_row)
+        modes.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.rb_layeredfs = ttk.Radiobutton(
+            modes,
+            text="LayeredFS — обновить файлы установленного NSP на SD (рекомендуется, без исходного .nsp)",
+            variable=self.var_apply_mode,
+            value="layeredfs",
+        )
+        self.rb_layeredfs.grid(row=0, column=0, sticky="w")
         self.rb_install_over = ttk.Radiobutton(
-            mode_row,
-            text="Пересобрать исходный NSP (установится поверх уже установленного)",
+            modes,
+            text="install-over — запасной вариант: пересобрать исходный NSP (установится поверх уже установленного)",
             variable=self.var_apply_mode,
             value="install_over",
         )
-        self.rb_install_over.pack(side="left", padx=(8, 0))
+        self.rb_install_over.grid(row=1, column=0, sticky="w")
         self.rb_overlay = ttk.Radiobutton(
-            mode_row,
+            modes,
             text="Отдельный патч-титул: RomFS-оверлей",
             variable=self.var_apply_mode,
             value="overlay",
         )
-        self.rb_overlay.pack(side="left", padx=(8, 0))
+        self.rb_overlay.grid(row=2, column=0, sticky="w")
         self.rb_sd_copy = ttk.Radiobutton(
-            mode_row,
-            text="Отдельный патч-титул: копировать на SD с заменой",
+            modes,
+            text="Отдельный патч-титул: копировать на SD с заменой при запуске",
             variable=self.var_apply_mode,
             value="sd_copy",
         )
-        self.rb_sd_copy.pack(side="left", padx=(8, 0))
+        self.rb_sd_copy.grid(row=3, column=0, sticky="w")
 
-        files_box = ttk.LabelFrame(outer, text="Файлы для замены (путь — относительно папки игры на SD)", padding=6)
+        files_box = ttk.LabelFrame(outer, text="Файлы для замены/добавления (путь — относительно папки игры на SD)", padding=6)
         files_box.grid(row=3, column=0, sticky="nsew", pady=(6, 0))
         files_box.columnconfigure(0, weight=1)
         files_box.rowconfigure(0, weight=1)
         cols = ("local", "rel")
-        self.tree = ttk.Treeview(files_box, columns=cols, show="headings", height=8, selectmode="extended")
+        self.tree = ttk.Treeview(files_box, columns=cols, show="headings", height=7, selectmode="extended")
         self.tree.heading("local", text="Локальный файл/папка")
         self.tree.heading("rel", text="Путь внутри папки игры (относительно sdmc:/switch/<папка>)")
         self.tree.column("local", width=420, anchor="w")
@@ -1863,10 +2462,18 @@ class PatchPackDialog(tk.Toplevel):
         ttk.Button(fbtns, text="Добавить папку...", command=self._add_folder).pack(fill="x", pady=(4, 0))
         ttk.Button(fbtns, text="Удалить выбранное", command=self._remove_selected).pack(fill="x", pady=(4, 0))
         ttk.Button(fbtns, text="Очистить", command=self._clear_items).pack(fill="x", pady=(4, 0))
-        ttk.Label(files_box, text="Подсказка: можно добавить папку целиком. Путь назначения — куда положить внутри папки игры (например: data или game.nro).", foreground=MUTED, wraplength=860, justify="left").grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(
+            files_box,
+            text=(
+                "Для LayeredFS выбранные файлы попадут в atmosphere/contents/<TitleID>/romfs/payload/switch/<папка>/... "
+                "(заменяют файлы установленного NSP и добавляют новые). Путь назначения — например: data или game.nro."
+            ),
+            foreground=MUTED, wraplength=920, justify="left",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        meta = ttk.LabelFrame(outer, text="Метаданные (для режима «поверх NSP» пусто = как в исходном NSP)", padding=6)
+        meta = ttk.LabelFrame(outer, text="Метаданные", padding=6)
         meta.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        self.meta_frame = meta
         meta.columnconfigure(1, weight=1)
         meta.columnconfigure(3, weight=1)
         ttk.Label(meta, text="Название:").grid(row=0, column=0, sticky="w")
@@ -1878,54 +2485,70 @@ class PatchPackDialog(tk.Toplevel):
         ttk.Label(meta, text="Издатель:").grid(row=1, column=0, sticky="w", pady=(4, 0))
         self.entry_publisher = ttk.Entry(meta, textvariable=self.var_publisher)
         self.entry_publisher.grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=(4, 0))
-        ttk.Label(meta, text="Title ID:").grid(row=1, column=2, sticky="w", pady=(4, 0))
+        self.lbl_title_id = ttk.Label(meta, text="Title ID:")
+        self.lbl_title_id.grid(row=1, column=2, sticky="w", pady=(4, 0))
         self.entry_title_id = ttk.Entry(meta, textvariable=self.var_title_id)
         self.entry_title_id.grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=(4, 0))
         ttk.Label(meta, text="Иконка (опц.):").grid(row=2, column=0, sticky="w", pady=(4, 0))
         icon_row = ttk.Frame(meta)
         icon_row.grid(row=2, column=1, columnspan=3, sticky="ew", pady=(4, 0))
         icon_row.columnconfigure(0, weight=1)
-        ttk.Entry(icon_row, textvariable=self.var_icon).grid(row=0, column=0, sticky="ew", padx=(4, 4))
-        ttk.Button(icon_row, text="Выбрать...", command=self._browse_icon).grid(row=0, column=1)
+        self.entry_icon = ttk.Entry(icon_row, textvariable=self.var_icon)
+        self.entry_icon.grid(row=0, column=0, sticky="ew", padx=(4, 4))
+        self.btn_icon = ttk.Button(icon_row, text="Выбрать...", command=self._browse_icon)
+        self.btn_icon.grid(row=0, column=1)
 
         out = ttk.LabelFrame(outer, text="Сборка", padding=6)
         out.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        self.out_frame = out
         out.columnconfigure(1, weight=1)
-        ttk.Label(out, text="prod.keys:").grid(row=0, column=0, sticky="w")
+        self.lbl_keys = ttk.Label(out, text="prod.keys:")
+        self.lbl_keys.grid(row=0, column=0, sticky="w")
         kr = ttk.Frame(out)
         kr.grid(row=0, column=1, sticky="ew", padx=(4, 0))
         kr.columnconfigure(0, weight=1)
-        ttk.Entry(kr, textvariable=self.var_keys).grid(row=0, column=0, sticky="ew")
-        ttk.Button(kr, text="Выбрать...", command=self._browse_keys).grid(row=0, column=1, padx=(4, 0))
+        self.entry_keys = ttk.Entry(kr, textvariable=self.var_keys)
+        self.entry_keys.grid(row=0, column=0, sticky="ew")
+        self.btn_keys = ttk.Button(kr, text="Выбрать...", command=self._browse_keys)
+        self.btn_keys.grid(row=0, column=1, padx=(4, 0))
         ttk.Label(out, text="Папка вывода:").grid(row=1, column=0, sticky="w", pady=(4, 0))
         orow = ttk.Frame(out)
         orow.grid(row=1, column=1, sticky="ew", padx=(4, 0), pady=(4, 0))
         orow.columnconfigure(0, weight=1)
-        ttk.Entry(orow, textvariable=self.var_output).grid(row=0, column=0, sticky="ew")
+        self.entry_output = ttk.Entry(orow, textvariable=self.var_output)
+        self.entry_output.grid(row=0, column=0, sticky="ew")
         ttk.Button(orow, text="Выбрать...", command=self._browse_output).grid(row=0, column=1, padx=(4, 0))
         opts = ttk.Frame(out)
         opts.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ttk.Checkbutton(opts, text="Сжать NSP (LZ4, рекомендуется)", variable=self.var_compress).pack(side="left")
-        ttk.Checkbutton(opts, text="Оставить несжатый NSP рядом", variable=self.var_keep_plain).pack(side="left", padx=(12, 0))
+        self.chk_compress = ttk.Checkbutton(opts, text="Сжать NSP (LZ4, рекомендуется)", variable=self.var_compress)
+        self.chk_compress.pack(side="left")
+        self.chk_keep_plain = ttk.Checkbutton(opts, text="Оставить несжатый NSP рядом", variable=self.var_keep_plain)
+        self.chk_keep_plain.pack(side="left", padx=(12, 0))
 
         logf = ttk.LabelFrame(outer, text="Журнал", padding=3)
-        logf.grid(row=7, column=0, sticky="nsew", pady=(6, 0))
+        logf.grid(row=6, column=0, sticky="nsew", pady=(6, 0))
         logf.columnconfigure(0, weight=1)
         logf.rowconfigure(0, weight=1)
-        self.txt_log = ScrolledText(logf, height=8, state="disabled", wrap="word", font=("Consolas", 9))
+        self.txt_log = ScrolledText(logf, height=7, state="disabled", wrap="word", font=("Consolas", 9))
         self.txt_log.grid(row=0, column=0, sticky="nsew")
+
         bottom = ttk.Frame(outer)
-        bottom.grid(row=8, column=0, sticky="ew", pady=(6, 0))
-        bottom.columnconfigure(1, weight=1)
-        self.btn_build = ttk.Button(bottom, text="Собрать патч-NSP", command=self._start)
+        bottom.grid(row=7, column=0, sticky="ew", pady=(6, 0))
+        bottom.columnconfigure(2, weight=1)
+        self.btn_build = ttk.Button(bottom, text="Подготовить LayeredFS (SD)", command=self._start)
         self.btn_build.grid(row=0, column=0, ipadx=8)
-        ttk.Button(bottom, text="Закрыть", command=self._on_close).grid(row=0, column=2)
+        self.btn_explorer = ttk.Button(
+            bottom, text="MTP: копировать / RomFS Explorer…", command=self._open_explorer_for_tid
+        )
+        self.btn_explorer.grid(row=0, column=1, padx=(6, 0))
+        ttk.Button(bottom, text="Закрыть", command=self._on_close).grid(row=0, column=3)
         self.progress = ttk.Progressbar(outer, variable=self.var_progress, maximum=1.0)
-        self.progress.grid(row=9, column=0, sticky="ew", pady=(4, 0))
-        ttk.Label(outer, textvariable=self.var_status, foreground="#333333").grid(row=10, column=0, sticky="w", pady=(2, 0))
+        self.progress.grid(row=8, column=0, sticky="ew", pady=(4, 0))
+        ttk.Label(outer, textvariable=self.var_status, foreground="#333333").grid(row=9, column=0, sticky="w", pady=(2, 0))
         self._log(
-            "Режим «поверх NSP»: выберите исходный .nsp, добавьте файлы для замены — получится полный NSP с тем же Title ID, "
-            "который ставится через DBI поверх уже установленной игры. Отдельные патч-титулы (RomFS-оверлей / SD) — как вариант."
+            "Основной режим — LayeredFS: укажите Title ID установленной игры (16 hex), папку игры и файлы для замены. "
+            "Исходный .nsp и prod.keys не нужны; результат — SD/atmosphere/contents/<TitleID>/romfs/... "
+            "для копирования на карту (RomFS Explorer по MTP)."
         )
 
     def _log(self, msg: str) -> None:
@@ -1944,6 +2567,12 @@ class PatchPackDialog(tk.Toplevel):
         try:
             self.after(0, _append)
         except tk.TclError:
+            pass
+
+    def _set_enabled(self, widget: tk.Widget, enabled: bool) -> None:
+        try:
+            widget.configure(state="normal" if enabled else "disabled")
+        except (tk.TclError, AttributeError):
             pass
 
     def _refresh_tree(self) -> None:
@@ -2005,7 +2634,8 @@ class PatchPackDialog(tk.Toplevel):
         rel = self._ask_rel(p.name)
         if rel is None:
             return
-        self._items.append((str(p), rel.replace("\\", "/").strip("/")))
+        rel = rel.replace("\\", "/").strip("/") or p.name
+        self._items.append((str(p), rel))
         self._refresh_tree()
 
     def _remove_selected(self) -> None:
@@ -2028,22 +2658,17 @@ class PatchPackDialog(tk.Toplevel):
         self._refresh_tree()
 
     def _on_mode_changed(self) -> None:
-        mode = self.var_apply_mode.get() or "overlay"
+        mode = self.var_apply_mode.get() or "layeredfs"
+        layered = mode == "layeredfs"
+        install_over = mode == "install_over"
         try:
-            if mode == "install_over":
-                # Чтобы по умолчанию сохранить метаданные исходного NSP, убираем шаблонные значения.
+            if install_over:
                 if self.var_title.get().strip() in ("", f"{self._target_hint} Patch".strip()):
                     self.var_title.set("")
                 if self.var_publisher.get().strip() == "nsp-nrobuilder":
                     self.var_publisher.set("")
                 if self.var_version.get().strip() == "1.0.0":
                     self.var_version.set("")
-                self.var_title_id.set("")
-                self.entry_title_id.configure(state="disabled")
-                self.lbl_target_hint.configure(text="пусто = определится из исходного NSP")
-                self.lbl_next_hint.configure(text="пусто = оставить путь запуска из исходного NSP")
-                self.btn_build.configure(text="Собрать NSP поверх установленного")
-                self.var_status.set("Режим «поверх NSP»: укажите исходный NSP и файлы для замены.")
             else:
                 if not self.var_title.get().strip():
                     hint = self.var_target.get().strip() or self._target_hint
@@ -2053,9 +2678,49 @@ class PatchPackDialog(tk.Toplevel):
                     self.var_publisher.set("nsp-nrobuilder")
                 if not self.var_version.get().strip():
                     self.var_version.set("1.0.0")
-                self.entry_title_id.configure(state="normal")
+            self._set_enabled(self.entry_base_nsp, install_over)
+            self._set_enabled(self.btn_browse_base, install_over)
+            self.base_frame.configure(
+                text=(
+                    "Исходный NSP (нужен только для запасного режима install-over)"
+                    if not install_over
+                    else "Исходный NSP (для пересборки поверх уже установленного)"
+                )
+            )
+            self._set_enabled(self.entry_next_nro, not layered)
+            self._set_enabled(self.entry_target, True)
+            for w in (self.entry_title, self.entry_publisher, self.entry_version, self.entry_icon, self.btn_icon):
+                self._set_enabled(w, not layered)
+            self._set_enabled(self.entry_title_id, not install_over)
+            self._set_enabled(self.entry_keys, not layered)
+            self._set_enabled(self.btn_keys, not layered)
+            self._set_enabled(self.chk_compress, not layered)
+            self._set_enabled(self.chk_keep_plain, not layered)
+            self.out_frame.configure(text=("Сохранение LayeredFS" if layered else "Сборка"))
+            self.lbl_keys.configure(
+                text=("prod.keys (не нужен для LayeredFS):" if layered else "prod.keys:")
+            )
+            if layered:
+                self.lbl_target_hint.configure(text="например: clx  (или switch/clx) — обязательно")
+                self.lbl_next_hint.configure(text="не используется в LayeredFS")
+                self.lbl_title_id.configure(text="Title ID установленной игры (обязательно):")
+                self.meta_frame.configure(text="Метаданные (для LayeredFS не используются, кроме Title ID)")
+                self.btn_build.configure(text="Подготовить LayeredFS (SD)")
+                self.var_status.set(
+                    "LayeredFS: укажите Title ID установленной игры, папку игры и файлы. Исходный .nsp и ключи не нужны."
+                )
+            elif install_over:
+                self.lbl_target_hint.configure(text="пусто = определится из исходного NSP")
+                self.lbl_next_hint.configure(text="пусто = оставить путь запуска из исходного NSP")
+                self.lbl_title_id.configure(text="Title ID (нельзя менять):")
+                self.meta_frame.configure(text="Метаданные (пусто = как в исходном NSP)")
+                self.btn_build.configure(text="Собрать NSP поверх установленного")
+                self.var_status.set("Режим install-over: укажите исходный NSP и файлы для замены.")
+            else:
                 self.lbl_target_hint.configure(text="например: clx  (или switch/clx)")
-                self.lbl_next_hint.configure(text="пусто = sdmc:/switch/<папка>/<папка>.nro (укажите точный NRO игры!)")
+                self.lbl_next_hint.configure(text="пусто = sdmc:/switch/<папка>/<папка>.nro")
+                self.lbl_title_id.configure(text="Title ID (необязательно, иначе авто):")
+                self.meta_frame.configure(text="Метаданные (для патч-NSP)")
                 self.btn_build.configure(text="Собрать патч-NSP")
                 self.var_status.set(
                     "Режим отдельного патч-титула: укажите папку игры в sdmc:/switch/ и файлы для замены."
@@ -2089,11 +2754,42 @@ class PatchPackDialog(tk.Toplevel):
         if path:
             self.var_icon.set(path)
 
+    def _open_explorer_for_tid(self) -> None:
+        tid = ""
+        target = self.var_target.get().strip()
+        sd_tree = None
+        initial_tab = "explorer"
+        if self._last_result is not None and self._last_result.apply_mode == "layeredfs":
+            tid = self._last_result.title_id
+            target = self._last_result.target_switch_dir or target
+            sd_tree = self._last_result.sd_root
+            # После сборки LayeredFS сразу открываем вкладку копирования результата на SD
+            # (RomFS Explorer — соседняя вкладка этого же окна).
+            initial_tab = "main"
+        else:
+            tid = self.var_title_id.get().strip()
+        try:
+            target_norm = normalize_switch_target(target) if target else ""
+        except ToolError:
+            target_norm = ""
+        try:
+            tid_norm = normalize_title_id(tid) if tid else ""
+        except ToolError:
+            tid_norm = ""
+        MtpDialog(
+            self,
+            initial_tab=initial_tab,
+            explore_title_id=tid_norm,
+            explore_target=target_norm,
+            initial_sd_tree=sd_tree,
+        )
+
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         state = "disabled" if busy else "normal"
         try:
             self.btn_build.configure(state=state)
+            self.btn_explorer.configure(state=state)
         except Exception:
             pass
         try:
@@ -2104,7 +2800,7 @@ class PatchPackDialog(tk.Toplevel):
     def _start(self) -> None:
         if self._busy:
             return
-        mode = (self.var_apply_mode.get() or "overlay")
+        mode = (self.var_apply_mode.get() or "layeredfs")
         target = self.var_target.get().strip()
         base_raw = self.var_base_nsp.get().strip()
         if mode == "install_over":
@@ -2129,34 +2825,60 @@ class PatchPackDialog(tk.Toplevel):
             messagebox.showerror("Патч", "Не найдены:\n" + "\n".join(missing[:10]), parent=self)
             return
         keys = self.var_keys.get().strip()
-        if not keys:
-            messagebox.showwarning("Патч", "Укажите prod.keys (нужны для сборки NSP).", parent=self)
-            return
+        title_id = self.var_title_id.get().strip() or None
+        if mode == "layeredfs":
+            if not title_id:
+                messagebox.showwarning(
+                    "Патч",
+                    "Для LayeredFS укажите Title ID установленной игры (16 hex, например 0100a1b2c3d40000).",
+                    parent=self,
+                )
+                return
+            try:
+                title_id = normalize_title_id(title_id)
+            except ToolError as exc:
+                messagebox.showerror("Патч", str(exc), parent=self)
+                return
+        else:
+            if mode != "install_over" and title_id:
+                try:
+                    title_id = normalize_title_id(title_id)
+                except ToolError as exc:
+                    messagebox.showerror("Патч", str(exc), parent=self)
+                    return
+            if not keys:
+                messagebox.showwarning("Патч", "Укажите prod.keys (нужны для сборки NSP).", parent=self)
+                return
         files = [(Path(p), rel) for p, rel in self._items]
+        layered = mode == "layeredfs"
         opts = PatchPackOptions(
             target_switch_dir=target,
             files=files,
             output_dir=Path(self.var_output.get().strip() or DEFAULT_OUT_DIR),
-            title=self.var_title.get().strip() or None,
-            publisher=self.var_publisher.get().strip() or None,
-            version=self.var_version.get().strip() or None,
-            title_id=(None if mode == "install_over" else (self.var_title_id.get().strip() or None)),
-            icon_path=Path(self.var_icon.get().strip()) if self.var_icon.get().strip() else None,
-            keys_path=Path(keys),
-            next_nro=self.var_next_nro.get().strip() or None,
-            compress_lz=bool(self.var_compress.get()),
+            title=None if layered else (self.var_title.get().strip() or None),
+            publisher=None if layered else (self.var_publisher.get().strip() or None),
+            version=None if layered else (self.var_version.get().strip() or None),
+            title_id=(None if mode == "install_over" else title_id),
+            icon_path=(Path(self.var_icon.get().strip()) if (not layered and self.var_icon.get().strip()) else None),
+            keys_path=(Path(keys) if (not layered and keys) else None),
+            next_nro=(None if layered else (self.var_next_nro.get().strip() or None)),
+            compress_lz=bool(self.var_compress.get()) if not layered else False,
             lz_exe=self.parent_window.lz_exe,
-            keep_plain=bool(self.var_keep_plain.get()),
+            keep_plain=bool(self.var_keep_plain.get()) if not layered else False,
             apply_mode=mode,
-            base_nsp=Path(base_raw) if base_raw else None,
+            base_nsp=(Path(base_raw) if (mode == "install_over" and base_raw) else None),
         )
         self.txt_log.configure(state="normal")
         self.txt_log.delete("1.0", "end")
         self.txt_log.configure(state="disabled")
         self.var_progress.set(0.0)
-        self.var_status.set(
-            "Пересборка исходного NSP с заменой файлов..." if mode == "install_over" else "Сборка патч-NSP..."
-        )
+        if mode == "layeredfs":
+            status = "Подготовка LayeredFS (SD-дерево)…"
+        elif mode == "install_over":
+            status = "Пересборка исходного NSP с заменой файлов…"
+        else:
+            status = "Сборка патч-NSP…"
+        self.var_status.set(status)
         self._set_busy(True)
         def worker() -> None:
             try:
@@ -2182,10 +2904,31 @@ class PatchPackDialog(tk.Toplevel):
                     self.var_status.set(str(item[2]))
                 elif kind == "done":
                     result: PatchPackResult = item[1]
+                    self._last_result = result
                     self._set_busy(False)
                     self.var_progress.set(1.0)
-                    self.var_status.set(f"Готово: {result.nsp_path.name}")
-                    if result.apply_mode == "install_over":
+                    if result.apply_mode == "layeredfs":
+                        self.var_status.set("Готово: LayeredFS (SD-дерево)")
+                        sd_root = result.sd_root or result.out_dir
+                        msg = (
+                            "LayeredFS-патч для уже установленного NSP подготовлен:\n"
+                            f"{result.out_dir}\n\n"
+                            f"SD-дерево: {sd_root}\n"
+                            f"Title ID установленного NSP: {result.title_id.upper()}\n"
+                            f"Папка игры: sdmc:/switch/{result.target_switch_dir}/\n"
+                            f"Файлов: {result.file_count}\n\n"
+                            "Дальше: скопируйте содержимое папки SD на карту памяти в корень (sdmc:/) — "
+                            "кнопкой «MTP: копировать / RomFS Explorer…» (вкладка «Установка NSP и копирование на SD» — "
+                            "нажмите «Скопировать на SD»), через вкладку RomFS Explorer или вручную/картридером. "
+                            "Затем полностью перезапустите игру.\n\n"
+                            "Исходный .nsp пересобирать и переустанавливать не нужно.\n"
+                            "Важно: удаление файла в atmosphere/contents/… убирает переопределение LayeredFS; "
+                            "если файл встроен в NSP, игра снова увидит оригинал из NSP."
+                        )
+                        self._log(f"LayeredFS готов: {result.out_dir}")
+                        messagebox.showinfo("LayeredFS готов", msg, parent=self)
+                    elif result.apply_mode == "install_over":
+                        self.var_status.set(f"Готово: {result.nsp_path.name}")
                         msg = (
                             "NSP для установки поверх уже установленного готов:\n"
                             f"{result.nsp_path}\n\n"
@@ -2206,7 +2949,9 @@ class PatchPackDialog(tk.Toplevel):
                                 "\nИсходный NSP форвардер: при запуске игры выбранные файлы будут записаны "
                                 "на SD в sdmc:/switch/<папка>/ с заменой старых (маркер patchApply)."
                             )
+                        messagebox.showinfo("Патч-NSP готов", msg, parent=self)
                     else:
+                        self.var_status.set(f"Готово: {result.nsp_path.name}")
                         msg = (
                             "Патч-NSP собран:\n"
                             f"{result.nsp_path}\n\n"
@@ -2224,7 +2969,7 @@ class PatchPackDialog(tk.Toplevel):
                                 "Режим: RomFS-оверлей. Запускайте этот патч-титул — он подменит только выбранные файлы из RomFS "
                                 "(остальные файлы останутся на SD). Он не перезаписывает уже установленный NSP-файл на SD."
                             )
-                    messagebox.showinfo("Патч-NSP готов", msg, parent=self)
+                        messagebox.showinfo("Патч-NSP готов", msg, parent=self)
                     try:
                         open_path_in_explorer(result.out_dir)
                     except Exception:

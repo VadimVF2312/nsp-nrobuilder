@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from .errors import ToolError
+from .switch_paths import join_sd_path, normalize_sd_rel_path
 from .util import LogFn, noop_log
 
 THIS_PC_NAMESPACE = 0x11
@@ -123,6 +124,16 @@ class MtpDevice:
         return None
 
 
+@dataclass
+class MtpEntry:
+    """Элемент файловой системы SD-карты (для RomFS Explorer)."""
+
+    name: str
+    rel_path: str
+    is_dir: bool
+    size: int | None = None
+
+
 def storage_kind(display_name: str) -> str:
     low = (display_name or "").strip().lower()
     for kind, patterns in STORAGE_PATTERNS:
@@ -187,10 +198,7 @@ def _find_child(folder, name: str):
 def _norm_rel_dir(rel_dir: str | None) -> str:
     if not rel_dir:
         return ""
-    parts = [p for p in str(rel_dir).replace("\\", "/").split("/") if p and p != "."]
-    if any(p == ".." for p in parts):
-        raise ToolError(f"Недопустимый путь назначения: {rel_dir!r}")
-    return "/".join(parts)
+    return normalize_sd_rel_path(str(rel_dir), allow_empty=True)
 
 
 # --------------------------------------------------------------------------
@@ -412,6 +420,242 @@ class MtpSession:
         device = self.require_device_item(device_name, device_id)
         return self._navigate(device, kind, rel_dir, create=True)
 
+    # ---- RomFS Explorer: просмотр и операции с SD-картой ----
+
+    def _entry_from_item(self, rel: str, child) -> MtpEntry:
+        try:
+            name = child.Name or rel.rsplit("/", 1)[-1]
+        except Exception:
+            name = rel.rsplit("/", 1)[-1]
+        try:
+            is_dir = bool(child.IsFolder)
+        except Exception:
+            is_dir = False
+        size = None if is_dir else _item_size(child)
+        return MtpEntry(name=name, rel_path=rel, is_dir=is_dir, size=size)
+
+    def _entries_in_folder(self, rel: str, folder_item) -> list[MtpEntry]:
+        try:
+            children = list(folder_item.GetFolder.Items())
+        except Exception as exc:
+            raise ToolError(f"Не удалось прочитать папку SD:/{rel}: {exc}") from exc
+        entries: list[MtpEntry] = []
+        for child in children:
+            try:
+                name = child.Name or ""
+            except Exception:
+                continue
+            if not name:
+                continue
+            try:
+                entries.append(self._entry_from_item(join_sd_path(rel, name), child))
+            except Exception:
+                continue
+        entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
+        return entries
+
+    def list_dir(
+        self,
+        rel_dir: str = "",
+        *,
+        device_name: str | None = None,
+        device_id: str | None = None,
+    ) -> list[MtpEntry]:
+        """Список файлов/папок в SD:/rel_dir (rel_dir пустой = корень SD)."""
+        rel = normalize_sd_rel_path(rel_dir, allow_empty=True)
+        device = self.require_device_item(device_name, device_id)
+        if rel:
+            folder_item = self._navigate(device, "SD_CARD", rel, create=False)
+        else:
+            folder_item = self._storage_item(device, "SD_CARD")
+        return self._entries_in_folder(rel, folder_item)
+
+    def _resolve_sd_item(self, device, rel: str):
+        """Возвращает (нормализованный путь, parent_folder_item, child_item)."""
+        norm = normalize_sd_rel_path(rel)
+        if "/" in norm:
+            parent_rel, name = norm.rsplit("/", 1)
+            parent = self._navigate(device, "SD_CARD", parent_rel, create=False)
+        else:
+            parent = self._storage_item(device, "SD_CARD")
+            name = norm
+        child = _find_child(parent.GetFolder, name)
+        if child is None:
+            raise ToolError(f"На SD-карте не найдено: {norm}")
+        return norm, parent, child
+
+    def entry_info(
+        self,
+        rel_path: str,
+        *,
+        device_name: str | None = None,
+        device_id: str | None = None,
+    ) -> MtpEntry | None:
+        """Информация о пути на SD или None, если его нет."""
+        norm = normalize_sd_rel_path(rel_path)
+        try:
+            device = self.require_device_item(device_name, device_id)
+            norm, _parent, child = self._resolve_sd_item(device, norm)
+        except ToolError:
+            return None
+        return self._entry_from_item(norm, child)
+
+    def create_dir(
+        self,
+        rel_dir: str,
+        *,
+        exist_ok: bool = False,
+        device_name: str | None = None,
+        device_id: str | None = None,
+    ) -> str:
+        """Создаёт папку (и недостающие родительские) на SD-карте."""
+        rel = normalize_sd_rel_path(rel_dir)
+        device = self.require_device_item(device_name, device_id)
+        if "/" in rel:
+            parent_rel, leaf = rel.rsplit("/", 1)
+            parent = self._navigate(device, "SD_CARD", parent_rel, create=True)
+        else:
+            parent = self._storage_item(device, "SD_CARD")
+            leaf = rel
+        folder = parent.GetFolder
+        existing = _find_child(folder, leaf)
+        if existing is not None:
+            try:
+                is_folder = bool(existing.IsFolder)
+            except Exception:
+                is_folder = True
+            if not is_folder:
+                raise ToolError(f"На SD уже есть файл с именем «{leaf}»: {rel}")
+            if not exist_ok:
+                raise ToolError(f"Папка уже существует на SD: {rel}")
+            self._dir_cache[(str(device.Path), "SD_CARD", rel)] = existing
+            return rel
+        try:
+            folder.NewFolder(leaf)
+        except Exception as exc:
+            raise ToolError(f"Не удалось создать папку SD:/{rel}: {exc}") from exc
+        child = self._poll_for_child(folder, leaf)
+        if child is None:
+            raise ToolError(f"Не удалось создать папку SD:/{rel} (устройство не подтвердило создание).")
+        self._dir_cache[(str(device.Path), "SD_CARD", rel)] = child
+        return rel
+
+    def _delete_item_strict(self, child, label: str) -> None:
+        try:
+            item = self._to_ishell_item(child)
+            op = self._new_operation()
+            op.SetOperationFlags(COPY_FLAGS)
+            op.DeleteItem(item, None)
+            op.PerformOperations()
+            try:
+                aborted = bool(op.GetAnyOperationsAborted())
+            except Exception:
+                aborted = False
+            if aborted:
+                raise ToolError(f"Удаление «{label}» на устройстве было прервано.")
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(f"Не удалось удалить «{label}» на SD-карте: {exc}") from exc
+
+    def delete_path(
+        self,
+        rel_path: str,
+        *,
+        recursive: bool = False,
+        device_name: str | None = None,
+        device_id: str | None = None,
+    ) -> str:
+        """Удаляет файл или папку на SD-карте.
+
+        Папку можно удалить только пустой, если recursive=False. При
+        recursive=True содержимое удаляется по одному элементу (надёжнее
+        для MTP, чем рекурсивное удаление папки одним вызовом).
+        """
+        norm = normalize_sd_rel_path(rel_path)
+        device = self.require_device_item(device_name, device_id)
+        norm, _parent, child = self._resolve_sd_item(device, norm)
+        try:
+            is_dir = bool(child.IsFolder)
+        except Exception:
+            is_dir = False
+        if is_dir:
+            entries = self._entries_in_folder(norm, child)
+            if entries and not recursive:
+                raise ToolError(
+                    f"Папка не пуста: SD:/{norm}. Удалите содержимое или включите рекурсивное удаление."
+                )
+            for entry in entries:
+                self.delete_path(entry.rel_path, recursive=True, device_id=device.Path)
+            if entries:
+                norm, _parent, child = self._resolve_sd_item(device, norm)
+        self._delete_item_strict(child, norm)
+        self._dir_cache.clear()
+        return norm
+
+    def download_file(
+        self,
+        rel_path: str,
+        dest: Path | str,
+        *,
+        device_name: str | None = None,
+        device_id: str | None = None,
+    ) -> Path:
+        """Скачивает файл с SD-карты (через MTP) в локальную папку/файл."""
+        norm = normalize_sd_rel_path(rel_path)
+        device = self.require_device_item(device_name, device_id)
+        norm, _parent, child = self._resolve_sd_item(device, norm)
+        try:
+            is_dir = bool(child.IsFolder)
+        except Exception:
+            is_dir = False
+        if is_dir:
+            raise ToolError(f"Это папка, а не файл: SD:/{norm}")
+        remote_name = norm.rsplit("/", 1)[-1]
+        local = Path(dest).expanduser()
+        raw = str(dest)
+        if (local.exists() and local.is_dir()) or raw.endswith(("/", "\\")):
+            local = local / remote_name
+        if local.exists() and local.is_dir():
+            raise ToolError(f"Нельзя записать файл поверх папки: {local}")
+        local.parent.mkdir(parents=True, exist_ok=True)
+        if local.exists():
+            try:
+                local.unlink()
+            except OSError as exc:
+                raise ToolError(f"Не удалось перезаписать локальный файл {local}: {exc}") from exc
+        try:
+            src_item = self._to_ishell_item(child)
+            dest_folder = self._shell_api.SHCreateItemFromParsingName(
+                str(local.parent.resolve()), None, self._shell_api.IID_IShellItem
+            )
+            op = self._new_operation()
+            op.SetOperationFlags(COPY_FLAGS)
+            op.CopyItem(src_item, dest_folder, local.name, None)
+            op.PerformOperations()
+            try:
+                aborted = bool(op.GetAnyOperationsAborted())
+            except Exception:
+                aborted = False
+            if aborted:
+                raise ToolError(f"Скачивание SD:/{norm} было прервано.")
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(f"Не удалось скачать SD:/{norm}: {exc}") from exc
+        if not local.is_file():
+            raise ToolError(f"Файл не появился после скачивания: {local}")
+        remote_size = _item_size(child)
+        if remote_size is not None:
+            deadline = time.monotonic() + 10.0
+            while local.stat().st_size != remote_size and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if local.stat().st_size != remote_size:
+                raise ToolError(
+                    f"Размер скачанного файла не совпал: {local.stat().st_size} Б вместо {remote_size} Б ({norm})."
+                )
+        return local
+
     # ---- низкоуровневые операции IFileOperation ----
 
     def _to_ishell_item(self, folder_item):
@@ -570,25 +814,27 @@ class MtpSession:
             kind=kind, rel_dir="", overwrite=True, verify=True,
         )
 
-    def copy_switch_tree(
+    def copy_sd_tree(
         self,
-        local_switch_dir: Path | str,
+        local_tree: Path | str,
         *,
         device_name: str | None = None,
         device_id: str | None = None,
-        remote_prefix: str = "switch",
+        remote_prefix: str = "",
         skip_same_size: bool = True,
         progress: ProgressCopyFn | None = None,
         log: LogFn | None = None,
     ) -> dict:
-        """Копирует содержимое папки switch/ на SD-карту (хранилище SD Card).
+        """Копирует локальное дерево на SD-карту (хранилище SD Card).
 
         Файлы копируются по одному в remote_prefix/<относительный путь>.
+        remote_prefix="" означает корень SD (sdmc:/) — так копируется
+        LayeredFS-дерево (atmosphere/contents/...) или папка SD из результата.
         Если на SD уже есть файл с тем же именем и тем же размером, он
         пропускается (skip_same_size=True) — удобно для докачки.
         """
         log = log or noop_log
-        local_root = Path(local_switch_dir)
+        local_root = Path(local_tree)
         if not local_root.is_dir():
             raise ToolError(f"Папка не найдена: {local_root}")
         prefix = _norm_rel_dir(remote_prefix)
@@ -648,6 +894,28 @@ class MtpSession:
                 progress(idx, total, rel)
         return stats
 
+    def copy_switch_tree(
+        self,
+        local_switch_dir: Path | str,
+        *,
+        device_name: str | None = None,
+        device_id: str | None = None,
+        remote_prefix: str = "switch",
+        skip_same_size: bool = True,
+        progress: ProgressCopyFn | None = None,
+        log: LogFn | None = None,
+    ) -> dict:
+        """Копирует содержимое папки switch/ на SD-карту (в switch/)."""
+        return self.copy_sd_tree(
+            local_switch_dir,
+            device_name=device_name,
+            device_id=device_id,
+            remote_prefix=remote_prefix,
+            skip_same_size=skip_same_size,
+            progress=progress,
+            log=log,
+        )
+
 
 # --------------------------------------------------------------------------
 # Удобные обёртки для CLI/GUI (сами создают сессию в текущем потоке)
@@ -701,3 +969,105 @@ def copy_sd_mtp(
             local_switch_dir, device_name=device_name, remote_prefix=remote_prefix,
             skip_same_size=skip_same_size, progress=progress, log=log,
         )
+
+
+def copy_sd_tree_mtp(
+    local_tree: Path | str,
+    *,
+    device_name: str | None = None,
+    remote_prefix: str = "",
+    skip_same_size: bool = True,
+    progress: ProgressCopyFn | None = None,
+    log: LogFn | None = None,
+) -> dict:
+    with MtpSession(log=log) as session:
+        return session.copy_sd_tree(
+            local_tree, device_name=device_name, remote_prefix=remote_prefix,
+            skip_same_size=skip_same_size, progress=progress, log=log,
+        )
+
+
+def list_sd_mtp(rel_dir: str = "", *, device_name: str | None = None) -> list[MtpEntry]:
+    with MtpSession() as session:
+        return session.list_dir(rel_dir, device_name=device_name)
+
+
+def create_sd_dir_mtp(
+    rel_dir: str,
+    *,
+    device_name: str | None = None,
+    exist_ok: bool = False,
+) -> str:
+    with MtpSession() as session:
+        return session.create_dir(rel_dir, exist_ok=exist_ok, device_name=device_name)
+
+
+def delete_sd_mtp(
+    rel_path: str,
+    *,
+    device_name: str | None = None,
+    recursive: bool = False,
+) -> str:
+    with MtpSession() as session:
+        return session.delete_path(rel_path, recursive=recursive, device_name=device_name)
+
+
+def upload_sd_mtp(
+    local: Path | str,
+    *,
+    remote_dir: str = "",
+    name: str | None = None,
+    device_name: str | None = None,
+    overwrite: bool = True,
+) -> tuple[str, str]:
+    with MtpSession() as session:
+        return session.send_file(
+            local,
+            device_name=device_name,
+            kind="SD_CARD",
+            rel_dir=remote_dir,
+            name=name,
+            overwrite=overwrite,
+            verify=True,
+        )
+
+
+def download_sd_mtp(
+    rel_path: str,
+    dest: Path | str,
+    *,
+    device_name: str | None = None,
+) -> Path:
+    with MtpSession() as session:
+        return session.download_file(rel_path, dest, device_name=device_name)
+
+
+def resolve_sd_copy_source(path: Path | str) -> tuple[Path, str]:
+    """Определяет локальную папку и префикс на SD для копирования.
+
+    Поддерживает:
+      * папку SD (или результат сборки, внутри которого есть SD/) —
+        копируется в корень SD (prefix="");
+      * LayeredFS-результат: <результат>/SD/atmosphere/... -> в корень SD;
+      * папку switch/ (или папку порта с switch/) -> prefix="switch";
+      * папку atmosphere/ -> prefix="atmosphere".
+    Возвращает (локальный корень для копирования, remote_prefix).
+    """
+    p = Path(path).expanduser()
+    if not p.is_dir():
+        raise ToolError(f"Папка не найдена: {p}")
+    if p.name.lower() == "sd":
+        return p, ""
+    if p.name.lower() == "atmosphere":
+        return p, "atmosphere"
+    if p.name.lower() == "switch":
+        return p, "switch"
+    sd_sub = p / "SD"
+    if sd_sub.is_dir():
+        return sd_sub, ""
+    if (p / "atmosphere").is_dir():
+        # Корень SD без обёртки SD/ (например, скопированный atmosphere/... рядом с switch/).
+        return p, ""
+    if (p / "switch").is_dir():
+        return p / "switch", "switch"
+    return p, "switch"

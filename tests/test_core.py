@@ -36,6 +36,14 @@ from nsp_nrobuilder.nro import parse_nro_reader
 from nsp_nrobuilder.patch import inspect_nsp
 from nsp_nrobuilder.paths import HACBREWPACK, LOADER_NPDM, LOADER_NSO, find_lz_exe
 from nsp_nrobuilder.port import scan_port
+from nsp_nrobuilder.switch_paths import (
+    join_sd_path,
+    layeredfs_payload_rel,
+    layeredfs_romfs_rel,
+    normalize_sd_rel_path,
+    normalize_switch_target,
+    switch_game_rel,
+)
 from nsp_nrobuilder.util import safe_filename
 
 FAKE_KEYS = (
@@ -291,6 +299,152 @@ class HelperTests(unittest.TestCase):
         self.assertEqual((im2.format, im2.size, im2.mode), ("JPEG", (256, 256), "RGB"))
         with self.assertRaises(ToolError):
             normalize_icon_bytes(b"not an image")
+
+
+class SwitchPathTests(unittest.TestCase):
+    def test_layeredfs_paths_use_lowercase_title_id(self):
+        tid = "0100A1B2C3D40000"
+        self.assertEqual(
+            layeredfs_romfs_rel(tid),
+            "atmosphere/contents/0100a1b2c3d40000/romfs",
+        )
+        self.assertEqual(
+            layeredfs_payload_rel(tid, "switch/Clx"),
+            "atmosphere/contents/0100a1b2c3d40000/romfs/payload/switch/Clx",
+        )
+        self.assertEqual(switch_game_rel("switch/clx/"), "switch/clx")
+        self.assertEqual(join_sd_path("a", "/b/", "c"), "a/b/c")
+
+    def test_sd_path_validation(self):
+        self.assertEqual(normalize_sd_rel_path("\\atmosphere\\contents\\x\\"), "atmosphere/contents/x")
+        self.assertEqual(normalize_sd_rel_path("sdmc:/switch/clx", allow_empty=True), "switch/clx")
+        self.assertEqual(normalize_sd_rel_path("", allow_empty=True), "")
+        for bad in ("../evil", "a/../../b", "a:b", ""):
+            with self.assertRaises(ToolError):
+                normalize_sd_rel_path(bad)
+        with self.assertRaises(ToolError):
+            normalize_switch_target("")
+
+    def test_resolve_sd_copy_source(self):
+        from nsp_nrobuilder import mtp
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            sd = root / "result" / "SD"
+            (sd / "atmosphere" / "contents" / "0100a1b2c3d40000" / "romfs").mkdir(parents=True)
+            (sd / "atmosphere" / "contents" / "0100a1b2c3d40000" / "romfs" / "overlayFirst").write_bytes(b"1")
+            self.assertEqual(mtp.resolve_sd_copy_source(sd), (sd, ""))
+            self.assertEqual(mtp.resolve_sd_copy_source(root / "result"), (sd, ""))
+
+            sw = root / "port" / "switch" / "clx"
+            sw.mkdir(parents=True)
+            self.assertEqual(mtp.resolve_sd_copy_source(root / "port" / "switch"), (root / "port" / "switch", "switch"))
+            self.assertEqual(mtp.resolve_sd_copy_source(root / "port"), (root / "port" / "switch", "switch"))
+            self.assertEqual(mtp.resolve_sd_copy_source(sw), (sw, "switch"))
+
+            atmo = root / "atmosphere"
+            atmo.mkdir()
+            self.assertEqual(mtp.resolve_sd_copy_source(atmo), (atmo, "atmosphere"))
+
+            plain = root / "clx"
+            plain.mkdir()
+            self.assertEqual(mtp.resolve_sd_copy_source(plain), (plain, "switch"))
+
+            both = root / "sdroot"
+            (both / "atmosphere").mkdir(parents=True)
+            (both / "switch").mkdir()
+            self.assertEqual(mtp.resolve_sd_copy_source(both), (both, ""))
+
+    def test_cli_parsers_for_layeredfs_and_explorer(self):
+        from nsp_nrobuilder.cli import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "patch-pack", "--target", "clx", "--title-id", "0100A1B2C3D40000", "file.bin",
+        ])
+        self.assertEqual(args.apply_mode, "auto")
+        self.assertEqual(args.title_id, "0100A1B2C3D40000")
+        for argv, cmd in (
+            (["mtp", "ls", "atmosphere/contents"], "ls"),
+            (["mtp", "mkdir", "atmosphere/contents/x"], "mkdir"),
+            (["mtp", "rm", "switch/clx/old.bin", "-r"], "rm"),
+            (["mtp", "put", "local.bin", "switch/clx"], "put"),
+            (["mtp", "get", "switch/clx/a.bin", "out.bin"], "get"),
+            (["mtp", "copy-sd", "out/SD"], "copy-sd"),
+        ):
+            parsed = parser.parse_args(argv)
+            self.assertEqual(parsed.mtp_cmd, cmd)
+
+
+class LayeredFSPatchPackTests(unittest.TestCase):
+    def _files(self, td: Path):
+        f1 = td / "config.ini"
+        f1.write_text("new-config", encoding="utf-8")
+        d = td / "data"
+        (d / "sub").mkdir(parents=True)
+        (d / "one.txt").write_text("one", encoding="utf-8")
+        (d / "sub" / "two.bin").write_bytes(b"\x01\x02")
+        return f1, d
+
+    def test_layeredfs_patch_pack_without_base_nsp(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            f1, d = self._files(td)
+            res = build_patch_pack_nsp(PatchPackOptions(
+                target_switch_dir="clx",
+                files=[(f1, "config.ini"), (d, "data")],
+                output_dir=td / "out",
+                title_id="0100A1B2C3D40000",
+                apply_mode="layeredfs",
+            ))
+            self.assertEqual(res.apply_mode, "layeredfs")
+            self.assertIsNone(res.nsp_path)
+            self.assertIsNone(res.lz_nsp_path)
+            self.assertIsNone(res.plain_nsp_path)
+            self.assertEqual(res.nsp_size, 0)
+            self.assertEqual(res.title_id, "0100a1b2c3d40000")
+            self.assertEqual(res.target_switch_dir, "clx")
+            self.assertEqual(res.file_count, 3)
+            self.assertEqual(res.total_bytes, len("new-config") + len("one") + 2)
+            self.assertFalse(any(res.out_dir.glob("*.nsp")))
+            self.assertIsNotNone(res.sd_root)
+            romfs = res.sd_root / "atmosphere" / "contents" / "0100a1b2c3d40000" / "romfs"
+            self.assertTrue(romfs.is_dir())
+            self.assertEqual((romfs / "overlayFirst").read_bytes(), b"1")
+            payload = romfs / "payload" / "switch" / "clx"
+            self.assertEqual((payload / "config.ini").read_text(encoding="utf-8"), "new-config")
+            self.assertEqual((payload / "data" / "one.txt").read_text(encoding="utf-8"), "one")
+            self.assertEqual((payload / "data" / "sub" / "two.bin").read_bytes(), b"\x01\x02")
+            note = (res.out_dir / "УСТАНОВКА_ПАТЧ.txt").read_text(encoding="utf-8-sig")
+            self.assertIn("LayeredFS", note)
+            self.assertIn("0100a1b2c3d40000", note)
+            self.assertIn("overlayFirst", note)
+            self.assertIn("RomFS Explorer", note)
+            # Никаких ключей/исходного NSP не требовалось.
+            self.assertFalse((td / "out" / "keys.dat").exists())
+
+    def test_layeredfs_is_default_without_base_and_requires_title_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            f1, _d = self._files(td)
+            res = build_patch_pack_nsp(PatchPackOptions(
+                target_switch_dir="switch/clx",
+                files=[(f1, "config.ini")],
+                output_dir=td / "out",
+                title_id="0100a1b2c3d40000",
+            ))
+            self.assertEqual(res.apply_mode, "layeredfs")
+            self.assertIsNone(res.nsp_path)
+            self.assertEqual(res.target_switch_dir, "clx")
+            with self.assertRaises(ToolError) as cm:
+                build_patch_pack_nsp(PatchPackOptions(
+                    target_switch_dir="clx",
+                    files=[(f1, "config.ini")],
+                    output_dir=td / "out2",
+                    apply_mode="auto",
+                ))
+            self.assertIn("Title ID", str(cm.exception))
 
 
 class BuildIntegrationTests(unittest.TestCase):
@@ -568,6 +722,45 @@ class BuildIntegrationTests(unittest.TestCase):
                 )
             finally:
                 shutil.rmtree(info2.extracted_dir.parent, ignore_errors=True)
+
+    def test_overlay_and_sd_copy_patch_titles_build(self):
+        if find_lz_exe() is None:
+            self.skipTest("HacBrewPackLZ (bin/hacbrewpacklz.exe) не найден")
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            _src, keys = self._make_tree(td)
+            f1 = td / "extra.txt"
+            f1.write_text("extra", encoding="utf-8")
+            cases = [
+                ("overlay", "overlay", False),
+                ("sd-copy", "sd_copy", True),
+                ("sd_copy", "sd_copy", True),
+            ]
+            for idx, (raw_mode, norm_mode, has_patch_apply) in enumerate(cases):
+                res = build_patch_pack_nsp(PatchPackOptions(
+                    target_switch_dir="switch/demo",
+                    files=[(f1, "data/extra.txt")],
+                    output_dir=td / f"out{idx}",
+                    keys_path=keys,
+                    compress_lz=False,
+                    apply_mode=raw_mode,
+                    title_id="0100a1b2c3d40000",
+                ))
+                self.assertEqual(res.apply_mode, norm_mode)
+                self.assertTrue(res.nsp_path.is_file())
+                self.assertEqual(res.target_switch_dir, "demo")
+                self.assertEqual(res.file_count, 1)
+                info = inspect_nsp(res.nsp_path, keys_path=keys)
+                try:
+                    romfs = info.extracted_dir / "romfs"
+                    self.assertEqual((romfs / "overlayFirst").is_file(), not has_patch_apply)
+                    self.assertEqual((romfs / "patchApply").is_file(), has_patch_apply)
+                    self.assertEqual(
+                        (romfs / "payload" / "switch" / "demo" / "data" / "extra.txt").read_text(encoding="utf-8"),
+                        "extra",
+                    )
+                finally:
+                    shutil.rmtree(info.extracted_dir.parent, ignore_errors=True)
 
     def test_missing_keys(self):
         with tempfile.TemporaryDirectory() as td:

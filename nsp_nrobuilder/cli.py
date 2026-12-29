@@ -186,7 +186,10 @@ def _cmd_patch_pack(args: argparse.Namespace) -> int:
     base_raw = (getattr(args, "base_nsp", None) or "").strip()
     requested_mode = str(getattr(args, "apply_mode", "auto") or "auto").replace("-", "_").lower()
     if requested_mode == "auto":
-        apply_mode = "install_over" if base_raw else "overlay"
+        # Без исходного NSP основной режим — LayeredFS (установленный NSP не трогаем).
+        apply_mode = "install_over" if base_raw else "layeredfs"
+    elif requested_mode in ("layeredfs", "layered", "layered_fs"):
+        apply_mode = "layeredfs"
     elif requested_mode in ("install_over", "overlay", "sd_copy"):
         apply_mode = requested_mode
     else:
@@ -210,6 +213,14 @@ def _cmd_patch_pack(args: argparse.Namespace) -> int:
             )
         if not (args.target and args.target.strip()):
             raise ToolError("Укажите папку игры на SD: --target (например, clx).")
+        if apply_mode == "layeredfs" and not (args.title_id and args.title_id.strip()):
+            raise ToolError(
+                "Для LayeredFS укажите Title ID установленной на Switch игры: "
+                "--title-id 0100a1b2c3d40000 (исходный .nsp не нужен)."
+            )
+        if apply_mode in ("overlay", "sd_copy") and not (args.keys and args.keys.strip()):
+            # Ключи всё равно ищутся автоматически; явная проверка не нужна.
+            pass
 
     opts = PatchPackOptions(
         target_switch_dir=args.target or "",
@@ -220,7 +231,7 @@ def _cmd_patch_pack(args: argparse.Namespace) -> int:
         version=args.version,
         title_id=args.title_id if apply_mode != "install_over" else None,
         icon_path=Path(args.icon) if args.icon else None,
-        keys_path=Path(args.keys) if args.keys else None,
+        keys_path=(Path(args.keys) if args.keys else None) if apply_mode != "layeredfs" else None,
         next_nro=args.next_nro,
         compress_lz=not bool(args.no_lz),
         lz_exe=Path(args.lz_exe) if args.lz_exe else None,
@@ -232,7 +243,20 @@ def _cmd_patch_pack(args: argparse.Namespace) -> int:
     result = build_patch_pack_nsp(opts, log=print)
     print()
     print("=" * 60)
-    if result.apply_mode == "install_over":
+    if result.apply_mode == "layeredfs":
+        print("Готово! LayeredFS-патч для уже установленного NSP подготовлен.")
+        print(f"  Папка:     {result.out_dir}")
+        if result.sd_root is not None:
+            print(f"  SD-дерево: {result.sd_root}")
+        print(f"  Title ID:  {result.title_id.upper()} (установленный NSP; .nsp не пересобирался)")
+        print(f"  Для игры:  sdmc:/switch/{result.target_switch_dir}/")
+        print(f"  Файлов:    {result.file_count} ({human_size(result.total_bytes)})")
+        print("  Скопируйте содержимое папки SD на карту памяти в корень (sdmc:/) через MTP")
+        print("  (RomFS Explorer в GUI или: nsp-nrobuilder.py mtp copy-sd <путь к SD>)")
+        print("  или картридер. Затем полностью перезапустите игру.")
+        print("  Внимание: удаление файла в atmosphere/contents/... убирает переопределение;")
+        print("  файл, встроенный в NSP, при этом вернётся.")
+    elif result.apply_mode == "install_over":
         print("Готово! Патч пересобран поверх исходного NSP.")
         print(f"  Папка:     {result.out_dir}")
         print(f"  NSP:       {result.nsp_path.name} ({human_size(result.nsp_size)})")
@@ -296,11 +320,10 @@ def _cmd_mtp(args: argparse.Namespace) -> int:
         return 0
 
     if args.mtp_cmd == "copy-sd":
-        src = Path(args.path)
-        switch_dir = src / "switch" if (src / "switch").is_dir() else (src / "SD" / "switch" if (src / "SD" / "switch").is_dir() else src)
-        if not switch_dir.is_dir():
-            raise ToolError(f"Не найдена папка switch/ для отправки: {switch_dir}")
-        print(f"Отправка {switch_dir} → SD Card:/{args.remote.strip('/') or 'switch'}")
+        src, detected_prefix = mtp.resolve_sd_copy_source(args.path)
+        prefix = detected_prefix if getattr(args, "remote", None) is None else args.remote
+        prefix_display = prefix.strip("/") or "(корень SD)"
+        print(f"Отправка {src} → SD Card:/{prefix_display}")
         counter = {"last": None}
 
         def on_progress(done: int, total: int, name: str) -> None:
@@ -309,10 +332,10 @@ def _cmd_mtp(args: argparse.Namespace) -> int:
                 counter["last"] = key
                 print(f"  {done}/{total}: {name}")
 
-        stats = mtp.copy_sd_mtp(
-            switch_dir,
+        stats = mtp.copy_sd_tree_mtp(
+            src,
             device_name=args.device,
-            remote_prefix=args.remote,
+            remote_prefix=prefix,
             skip_same_size=not args.force,
             progress=on_progress,
             log=print,
@@ -321,6 +344,84 @@ def _cmd_mtp(args: argparse.Namespace) -> int:
             f"Готово: скопировано {stats['copied']}, пропущено (уже были) {stats['skipped']}, "
             f"из них с подтверждённым размером {stats['verified']}."
         )
+        return 0
+
+    if args.mtp_cmd == "ls":
+        rel = (args.path or "").strip()
+        entries = mtp.list_sd_mtp(rel, device_name=args.device)
+        shown = rel.replace("\\", "/").strip("/") or "(корень SD)"
+        print(f"SD:/{shown}:")
+        if not entries:
+            print("  (пусто)")
+        for e in entries:
+            if e.is_dir:
+                print(f"  [папка] {e.name}/")
+            else:
+                size = human_size(e.size) if e.size is not None else "?"
+                print(f"  {size:>12}  {e.name}")
+        return 0
+
+    if args.mtp_cmd == "mkdir":
+        created = mtp.create_sd_dir_mtp(args.path, device_name=args.device)
+        print(f"Создана папка: SD:/{created}")
+        return 0
+
+    if args.mtp_cmd == "rm":
+        removed = mtp.delete_sd_mtp(args.path, device_name=args.device, recursive=bool(args.recursive))
+        print(f"Удалено: SD:/{removed}")
+        if removed.lower().startswith("atmosphere/contents/"):
+            print(
+                "Примечание: удалено переопределение LayeredFS. Если файл встроен в установленный NSP, "
+                "игра снова увидит оригинал из NSP."
+            )
+        return 0
+
+    if args.mtp_cmd == "put":
+        local = Path(args.local)
+        if not local.exists():
+            raise ToolError(f"Локальный файл/папка не найден: {local}")
+        remote_dir = args.remote or ""
+        if local.is_dir():
+            print(f"Отправка папки {local} → SD Card:/{remote_dir.strip('/') or '(корень SD)'}")
+            counter = {"last": None}
+
+            def on_put_progress(done: int, total: int, name: str) -> None:
+                key = (done, total)
+                if counter["last"] != key and (done == total or done % 5 == 0 or total <= 10):
+                    counter["last"] = key
+                    print(f"  {done}/{total}: {name}")
+
+            stats = mtp.copy_sd_tree_mtp(
+                local,
+                device_name=args.device,
+                remote_prefix=remote_dir,
+                skip_same_size=False,
+                progress=on_put_progress,
+                log=print,
+            )
+            print(
+                f"Готово: скопировано {stats['copied']}, "
+                f"с подтверждённым размером {stats['verified']}."
+            )
+        elif local.is_file():
+            name = args.name or local.name
+            status, detail = mtp.upload_sd_mtp(
+                local,
+                remote_dir=remote_dir,
+                name=name,
+                device_name=args.device,
+                overwrite=True,
+            )
+            remote_rel = f"{remote_dir.strip('/')}/{name}" if remote_dir.strip("/") else name
+            print(f"Файл отправлен: SD:/{remote_rel} — {status} ({detail})")
+        else:
+            raise ToolError(f"Это не файл и не папка: {local}")
+        return 0
+
+    if args.mtp_cmd == "get":
+        dest = Path(args.local) if args.local else Path.cwd()
+        saved = mtp.download_sd_mtp(args.remote_path, dest, device_name=args.device)
+        print(f"Скачано: SD:/{args.remote_path.strip('/')} → {saved} ({human_size(saved.stat().st_size)})")
         return 0
 
     raise ToolError("Неизвестная подкоманда mtp")
@@ -392,35 +493,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_patch.add_argument("--keep-temp", action="store_true", help="\u041d\u0435 \u0443\u0434\u0430\u043b\u044f\u0442\u044c \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u0443\u044e \u043f\u0430\u043f\u043a\u0443")
     p_patch.set_defaults(func=_cmd_patch)
 
-    # patch-pack (patch over installed NSP / small separate patch NSP)
+    # patch-pack (LayeredFS for installed NSP / fallback install-over / patch NSPs)
     p_pp = sub.add_parser(
         "patch-pack",
-        help="Патч для уже установленной игры: пересобрать исходный NSP с заменой файлов (поверх титула) или собрать отдельный патч-NSP",
+        help="Патч для уже установленной игры: LayeredFS на SD (исходный NSP не нужен), установка поверх NSP или отдельный патч-NSP",
     )
     p_pp.add_argument("--target", help="Папка игры на SD внутри switch/ (например: clx или switch/clx). Для install-over можно не указывать — определится из NSP")
-    p_pp.add_argument("--base-nsp", help="Исходный .nsp для режима install-over: будет пересобран с теми же Title ID/метаданными и заменёнными файлами")
+    p_pp.add_argument("--base-nsp", help="Исходный .nsp только для режима install-over (пересобрать NSP с теми же Title ID/метаданными)")
     p_pp.add_argument("--add", action="append", nargs=2, metavar=("LOCAL", "REL"), help="Добавить файл/папку и путь назначения внутри папки игры. Пример: --add C:\\build\\game.nro game.nro")
     p_pp.add_argument("files", nargs="*", help="Доп. локальные файлы (будут положены в корень папки игры по имени файла)")
     p_pp.add_argument("-o", "--output", help=f"Папка вывода (по умолчанию {DEFAULT_OUT_DIR})")
-    p_pp.add_argument("--title", help="Название (для install-over пусто = как в исходном NSP)")
-    p_pp.add_argument("--publisher", help="Издатель (для install-over пусто = как в исходном NSP)")
-    p_pp.add_argument("--version", help="Версия (для install-over пусто = как в исходном NSP)")
-    p_pp.add_argument("--title-id", help="Title ID (16 hex; нельзя менять в режиме install-over)")
-    p_pp.add_argument("--icon", help="Иконка (JPEG/PNG/...)")
-    p_pp.add_argument("--keys", help="Путь к prod.keys")
-    p_pp.add_argument("--next-nro", help="NRO, который запустится после применения (в install-over пусто = оставить путь из исходного NSP)")
+    p_pp.add_argument("--title", help="Название (для патч-NSP; для install-over пусто = как в исходном NSP)")
+    p_pp.add_argument("--publisher", help="Издатель (для патч-NSP; для install-over пусто = как в исходном NSP)")
+    p_pp.add_argument("--version", help="Версия (для патч-NSP; для install-over пусто = как в исходном NSP)")
+    p_pp.add_argument("--title-id", help="Title ID (16 hex): для layeredfs — Title ID установленной игры; для overlay/sd-copy — Title ID патч-титула; в install-over менять нельзя")
+    p_pp.add_argument("--icon", help="Иконка (JPEG/PNG/...) для патч-NSP")
+    p_pp.add_argument("--keys", help="Путь к prod.keys (не нужен для layeredfs)")
+    p_pp.add_argument("--next-nro", help="NRO, который запустится после применения (только overlay/sd-copy; в install-over пусто = из исходного NSP)")
     p_pp.add_argument(
         "--apply-mode",
-        choices=["auto", "install-over", "overlay", "sd-copy"],
+        choices=["auto", "layeredfs", "install-over", "overlay", "sd-copy"],
         default="auto",
         help=(
-            "Режим: auto (по умолчанию) = install-over, если указан --base-nsp, иначе overlay; "
-            "install-over = пересобрать исходный NSP с заменой файлов (установится поверх уже установленного); "
+            "Режим: auto (по умолчанию) = layeredfs без --base-nsp (исходный NSP не нужен, "
+            "SD/atmosphere/contents/<TITLEID>/romfs/...) или install-over с --base-nsp; "
+            "layeredfs = основной режим для уже установленного NSP; "
+            "install-over = запасной вариант: пересобрать исходный NSP с заменой файлов; "
             "overlay = отдельный патч-титул с RomFS-подменой; "
             "sd-copy = отдельный патч-титул, копирующий файлы на SD при запуске"
         ),
     )
-    p_pp.add_argument("--no-lz", action="store_true", help="Не сжимать (по умолчанию сжимается LZ4)")
+    p_pp.add_argument("--no-lz", action="store_true", help="Не сжимать (по умолчанию сжимается LZ4; не для layeredfs)")
     p_pp.add_argument("--lz-exe", help="Путь к hacbrewpacklz.exe")
     p_pp.add_argument("--keep-plain", action="store_true", help="Оставить несжатый NSP рядом")
     p_pp.add_argument("--keep-temp", action="store_true", help="Не удалять временную папку")
@@ -444,12 +547,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--target", choices=("sd", "nand"), default="sd", help="Куда устанавливать: sd или nand")
     p_inst.set_defaults(func=_cmd_mtp)
 
-    p_sd = mtp_sub.add_parser("copy-sd", help="Скопировать switch/ на SD-карту через MTP")
-    p_sd.add_argument("path", help="Папка switch/, либо папка с switch/, либо SD/, либо результат сборки")
+    p_sd = mtp_sub.add_parser("copy-sd", help="Скопировать switch/ или SD-дерево (LayeredFS) на SD-карту через MTP")
+    p_sd.add_argument("path", help="Папка switch/, SD/ (в т.ч. atmosphere/contents/...), либо результат сборки")
     p_sd.add_argument("--device", help="Имя MTP-устройства (по умолчанию Switch)")
-    p_sd.add_argument("--remote", default="switch", help="Куда копировать внутри SD Card (по умолчанию switch)")
+    p_sd.add_argument("--remote", default=None, help="Куда копировать внутри SD Card (по умолчанию определяется автоматически: switch/ или корень SD для LayeredFS)")
     p_sd.add_argument("--force", action="store_true", help="Копировать все файлы, даже если на SD уже есть файл того же размера")
     p_sd.set_defaults(func=_cmd_mtp)
+
+    p_ls = mtp_sub.add_parser("ls", help="RomFS Explorer: список файлов папки на SD-карте")
+    p_ls.add_argument("path", nargs="?", default="", help="Путь на SD (например, atmosphere/contents/0100.../romfs)")
+    p_ls.add_argument("--device", help="Имя MTP-устройства (по умолчанию Switch)")
+    p_ls.set_defaults(func=_cmd_mtp)
+
+    p_mkdir = mtp_sub.add_parser("mkdir", help="RomFS Explorer: создать папку на SD-карте")
+    p_mkdir.add_argument("path", help="Путь папки на SD (например, atmosphere/contents/0100.../romfs/payload/switch/clx)")
+    p_mkdir.add_argument("--device", help="Имя MTP-устройства (по умолчанию Switch)")
+    p_mkdir.set_defaults(func=_cmd_mtp)
+
+    p_rm = mtp_sub.add_parser("rm", help="RomFS Explorer: удалить файл/папку на SD-карте")
+    p_rm.add_argument("path", help="Путь на SD")
+    p_rm.add_argument("--recursive", "-r", action="store_true", help="Удалить папку со всем содержимым")
+    p_rm.add_argument("--device", help="Имя MTP-устройства (по умолчанию Switch)")
+    p_rm.set_defaults(func=_cmd_mtp)
+
+    p_put = mtp_sub.add_parser("put", help="RomFS Explorer: загрузить/заменить файл или папку на SD-карте через MTP")
+    p_put.add_argument("local", help="Локальный файл или папка")
+    p_put.add_argument("remote", nargs="?", default="", help="Папка назначения на SD (пусто = корень SD)")
+    p_put.add_argument("--name", help="Имя файла на SD (для одного файла; по умолчанию имя локального файла)")
+    p_put.add_argument("--device", help="Имя MTP-устройства (по умолчанию Switch)")
+    p_put.set_defaults(func=_cmd_mtp)
+
+    p_get = mtp_sub.add_parser("get", help="RomFS Explorer: скачать файл с SD-карты через MTP")
+    p_get.add_argument("remote_path", help="Путь файла на SD")
+    p_get.add_argument("local", nargs="?", default="", help="Локальный файл или папка назначения (по умолчанию текущая папка)")
+    p_get.add_argument("--device", help="Имя MTP-устройства (по умолчанию Switch)")
+    p_get.set_defaults(func=_cmd_mtp)
 
     return parser
 
