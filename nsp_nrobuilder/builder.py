@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import nacp as nacp_mod
@@ -195,7 +195,8 @@ class PatchPackOptions:
     lz_exe: Path | None = None
     keep_plain: bool = False
     keep_temp: bool = False
-    apply_mode: str = "overlay"     # "overlay" (romfs-first, default) or "sd_copy" (copy to SD on launch)
+    apply_mode: str = "overlay"     # "install_over" | "overlay" | "sd_copy"
+    base_nsp: Path | None = None    # исходный NSP для режима install_over
 
 
 @dataclass
@@ -213,6 +214,9 @@ class PatchPackResult:
     nsp_size: int
     lz_size: int | None
     logs: list[str]
+    apply_mode: str = "overlay"
+    replaced: list[str] = field(default_factory=list)
+    base_had_payload: bool | None = None
 
 
 def _default_patch_title_id(target_switch_dir: str, title: str) -> str:
@@ -223,15 +227,160 @@ def _default_patch_title_id(target_switch_dir: str, title: str) -> str:
     return normalize_title_id(tid)
 
 
+def _build_install_over_patch_pack(
+    opts: PatchPackOptions,
+    *,
+    say,
+    logs: list[str],
+    prog_fn: ProgressFn,
+) -> PatchPackResult:
+    """Пересобирает исходный NSP с заменой выбранных файлов (тот же Title ID)."""
+    base_nsp = Path(opts.base_nsp).expanduser() if opts.base_nsp else None
+    if base_nsp is None:
+        raise ToolError(
+            "Для режима «Установить поверх установленного NSP» нужен исходный NSP. "
+            "Укажите его в поле «Исходный NSP» / параметром --base-nsp."
+        )
+    if not base_nsp.is_file():
+        raise ToolError(f"Исходный NSP не найден: {base_nsp}")
+
+    files = _collect_patch_files(opts.files)
+    total_bytes = sum(fp.stat().st_size for fp, _ in files)
+    say(f"Исходный NSP: {base_nsp} ({human_size(base_nsp.stat().st_size)})")
+    say("Режим: установка поверх уже установленного NSP (полная пересборка, Title ID сохраняется).")
+    if opts.keep_plain and opts.compress_lz:
+        say("Примечание: в режиме установки поверх NSP оставляется только итоговый NSP (keep_plain не применяется).")
+    say(f"Файлов для замены: {len(files)} ({human_size(total_bytes)})")
+    for fp, rel in files[:30]:
+        say(f"  + {rel} <= {fp.name}")
+    if len(files) > 30:
+        say(f"  ... и ещё {len(files) - 30} файл(ов)")
+
+    # Импорт локальный: patch.py сам импортирует builder (normalize_title_id и др.).
+    from .patch import PatchOptions, patch_nsp
+
+    out_root = Path(opts.output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    target_req = (opts.target_switch_dir or "").strip() or None
+    stage_dir = Path(tempfile.mkdtemp(prefix=".install_over_stage_", dir=str(out_root)))
+    try:
+        patch_opts = PatchOptions(
+            nsp_path=base_nsp,
+            output_dir=stage_dir,
+            keys_path=opts.keys_path,
+            title=opts.title if (opts.title and opts.title.strip()) else None,
+            publisher=opts.publisher if (opts.publisher and opts.publisher.strip()) else None,
+            version=opts.version if (opts.version and opts.version.strip()) else None,
+            # Title ID всегда сохраняется от исходного NSP, чтобы установка легла поверх него.
+            title_id=None,
+            icon_path=Path(opts.icon_path).expanduser() if opts.icon_path else None,
+            compress_lz=opts.compress_lz,
+            lz_exe=opts.lz_exe,
+            keep_temp=opts.keep_temp,
+            install_over=True,
+            target_switch_dir=target_req,
+            target_files=files,
+            next_nro=opts.next_nro if (opts.next_nro and opts.next_nro.strip()) else None,
+        )
+        res = patch_nsp(patch_opts, log=say, progress=prog_fn)
+        target = res.target_switch_dir or _normalize_patch_target(target_req or "")
+        if res.target_switch_dir is None:
+            raise ToolError("Не удалось определить папку игры на SD для патча.")
+
+        # Переносим готовый NSP в отдельную папку результата (как у обычной сборки).
+        dest_dir = out_root / _make_output_dir_name(res.title, res.title_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_nsp = dest_dir / res.nsp_path.name
+        base_resolved = base_nsp.expanduser().resolve()
+        if dest_nsp.resolve() == base_resolved:
+            # Не перезаписываем исходный NSP, если он лежит в папке результата.
+            dest_nsp = dest_dir / f"{dest_nsp.stem} [patch]{dest_nsp.suffix}"
+            idx = 2
+            while dest_nsp.exists() and dest_nsp.resolve() != res.nsp_path.resolve():
+                dest_nsp = dest_dir / f"{base_resolved.stem} [patch {idx}]{base_resolved.suffix}"
+                idx += 1
+        if dest_nsp.exists() and dest_nsp.resolve() != res.nsp_path.resolve():
+            dest_nsp.unlink()
+        if res.nsp_path.resolve() != dest_nsp.resolve():
+            shutil.move(str(res.nsp_path), str(dest_nsp))
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    nsp_size = dest_nsp.stat().st_size
+    say(f"NSP для установки поверх исходного: {dest_nsp} ({human_size(nsp_size)})")
+
+    note = [
+        f"nsp-nrobuilder — {res.title}",
+        f"Title ID: {res.title_id.upper()} (сохранён от исходного NSP)",
+        f"Версия: {res.version}",
+        f"Исходный NSP: {base_nsp.name}",
+        f"Папка игры на SD: sdmc:/switch/{target}",
+        "",
+        "Патч полностью пересобран поверх исходного NSP: установите этот .nsp через DBI",
+        "поверх уже установленной игры (Title ID тот же — DBI заменит установленный титул).",
+        "После установки запускайте игру как обычно — файлы внутри NSP уже заменены.",
+        "",
+    ]
+    if res.base_had_payload:
+        note += [
+            "Исходный NSP был встроенным (embed): остальные файлы игры сохранены внутри нового NSP,",
+            "выбранные файлы заменены в RomFS. Добавлен маркер overlayFirst: файлы из NSP читаются",
+            "раньше старых копий на SD, поэтому замена применяется сразу после установки.",
+            "Новые файлы на SD (которых нет в NSP) по-прежнему доступны игре.",
+        ]
+    else:
+        note += [
+            "Исходный NSP был форвардером (данные игры на SD): выбранные файлы добавлены в NSP,",
+            "а при запуске игры загрузчик скопирует их в sdmc:/switch/<папка>/ поверх старых",
+            "(маркер patchApply). Остальные файлы игры по-прежнему читаются с SD.",
+        ]
+    note += [
+        "",
+        "Что заменено:",
+    ]
+    for item in res.replaced:
+        note.append(f"  - {item}")
+    note += [
+        "",
+        "Важно: для запуска NSP, собранных hacbrewpack, нужны сигпатчи Atmosphère (sigpatches).",
+    ]
+    if res.is_lz:
+        note.append("NSP сжат HacBrewPackLZ (LZ4): нужны прошивка 12.0.0+ и сигпатчи.")
+    (dest_dir / "УСТАНОВКА_ПАТЧ.txt").write_text("\n".join(note) + "\n", encoding="utf-8-sig")
+
+    prog_fn(1.0, "Готово")
+    say("Готово. Установите пересобранный NSP через DBI поверх уже установленного титула — файлы заменятся.")
+    return PatchPackResult(
+        nsp_path=dest_nsp,
+        lz_nsp_path=dest_nsp if res.is_lz else None,
+        plain_nsp_path=None if res.is_lz else dest_nsp,
+        out_dir=dest_dir,
+        title=res.title,
+        title_id=res.title_id,
+        version=res.version,
+        target_switch_dir=target,
+        file_count=len(files),
+        total_bytes=total_bytes,
+        nsp_size=nsp_size,
+        lz_size=nsp_size if res.is_lz else None,
+        logs=logs,
+        apply_mode="install_over",
+        replaced=list(res.replaced),
+        base_had_payload=res.base_had_payload,
+    )
+
+
 def build_patch_pack_nsp(
     opts: PatchPackOptions,
     log: LogFn | None = None,
     progress: ProgressFn | None = None,
 ) -> PatchPackResult:
-    """Build a small patch NSP containing only selected replacement files.
+    """Build a patch NSP.
 
     Modes:
-    - overlay (default): writes overlayFirst marker; loader prefers payload files from RomFS
+    - install_over: rebuilds the original NSP with selected files replaced in
+      romfs/payload/switch/<target>/... and keeps the original Title ID, so installing it via
+      DBI replaces the already installed title. Base NSP is required.
+    - overlay: writes overlayFirst marker; loader prefers payload files from RomFS
       over SD when this patch title is launched (RomFS overlay).
     - sd_copy: writes patchApply marker; loader copies payload files to SD (overwriting)
       when this patch title is launched, then launches next_nro.
@@ -243,6 +392,13 @@ def build_patch_pack_nsp(
     def say(msg: str) -> None:
         logs.append(msg)
         log_fn(msg)
+
+    apply_mode = (opts.apply_mode or "overlay").strip().lower()
+    if apply_mode not in ("install_over", "overlay", "sd_copy"):
+        raise ToolError(f"Неизвестный режим применения патча: {opts.apply_mode!r}")
+
+    if apply_mode == "install_over":
+        return _build_install_over_patch_pack(opts, say=say, logs=logs, prog_fn=prog_fn)
 
     for pth, what in ((LOADER_NSO, "загрузчик assets/exefs/main"), (LOADER_NPDM, "шаблон assets/exefs/main.npdm")):
         if not pth.is_file():
@@ -503,6 +659,7 @@ def build_patch_pack_nsp(
             nsp_size=primary_size,
             lz_size=lz_size,
             logs=logs,
+            apply_mode=apply_mode,
         )
     finally:
         if opts.keep_temp:

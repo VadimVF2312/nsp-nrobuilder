@@ -22,10 +22,18 @@ if str(ROOT) not in sys.path:
 from PIL import Image
 
 from nsp_nrobuilder import nacp, npdm
-from nsp_nrobuilder.builder import BuildOptions, build_nsp, default_title_id, normalize_title_id
+from nsp_nrobuilder.builder import (
+    BuildOptions,
+    PatchPackOptions,
+    build_nsp,
+    build_patch_pack_nsp,
+    default_title_id,
+    normalize_title_id,
+)
 from nsp_nrobuilder.errors import ToolError
 from nsp_nrobuilder.icon import placeholder_icon, normalize_icon_bytes
 from nsp_nrobuilder.nro import parse_nro_reader
+from nsp_nrobuilder.patch import inspect_nsp
 from nsp_nrobuilder.paths import HACBREWPACK, LOADER_NPDM, LOADER_NSO, find_lz_exe
 from nsp_nrobuilder.port import scan_port
 from nsp_nrobuilder.util import safe_filename
@@ -400,6 +408,91 @@ class BuildIntegrationTests(unittest.TestCase):
             self.assertNotEqual(res2.plain_nsp_path, res2.nsp_path)
             self.assertTrue(res2.plain_nsp_path.is_file())
             self.assertEqual(len(list(res2.out_dir.glob("*.nsp"))), 2)
+
+    def test_patch_install_over_embed(self):
+        if find_lz_exe() is None:
+            self.skipTest("HacBrewPackLZ (bin/hacbrewpacklz.exe) не найден")
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src, keys = self._make_tree(td)
+            base = build_nsp(BuildOptions(
+                input_path=src, output_dir=td / "base", mode="embed", keys_path=keys, copy_sd=False,
+            ))
+            new_file = td / "new_config.ini"
+            new_file.write_text("patched-config", encoding="utf-8")
+            extra = td / "extra.bin"
+            extra.write_bytes(b"\x01\x02\x03")
+            res = build_patch_pack_nsp(PatchPackOptions(
+                target_switch_dir="",
+                files=[(new_file, "data/file.txt"), (extra, "data/sub/extra.bin")],
+                output_dir=td / "patched",
+                keys_path=keys,
+                compress_lz=False,
+                apply_mode="install_over",
+                base_nsp=base.nsp_path,
+            ))
+            self.assertEqual(res.apply_mode, "install_over")
+            self.assertTrue(res.base_had_payload)
+            self.assertEqual(res.target_switch_dir, "demo")
+            self.assertEqual(res.title_id, base.title_id)
+            self.assertEqual(res.title, base.title)
+            self.assertEqual(res.version, base.version)
+            self.assertTrue(base.nsp_path.is_file())
+            self.assertNotEqual(res.nsp_path, base.nsp_path)
+            self.assertTrue((res.out_dir / "УСТАНОВКА_ПАТЧ.txt").is_file())
+
+            info = inspect_nsp(res.nsp_path, keys_path=keys)
+            try:
+                root = info.extracted_dir
+                self.assertEqual(info.title_id, base.title_id)
+                self.assertEqual(info.title, base.title)
+                demo = root / "romfs" / "payload" / "switch" / "demo"
+                self.assertEqual((demo / "data" / "file.txt").read_text(encoding="utf-8"), "patched-config")
+                self.assertEqual((demo / "data" / "sub" / "extra.bin").read_bytes(), b"\x01\x02\x03")
+                self.assertTrue((demo / "demo.nro").is_file())
+                self.assertTrue((root / "romfs" / "overlayFirst").is_file())
+                self.assertFalse((root / "romfs" / "patchApply").exists())
+            finally:
+                shutil.rmtree(info.extracted_dir.parent, ignore_errors=True)
+
+    def test_patch_install_over_forwarder(self):
+        if find_lz_exe() is None:
+            self.skipTest("HacBrewPackLZ (bin/hacbrewpacklz.exe) не найден")
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src, keys = self._make_tree(td)
+            base = build_nsp(BuildOptions(
+                input_path=src, output_dir=td / "base", mode="forwarder", keys_path=keys, copy_sd=False,
+            ))
+            new_file = td / "file.txt"
+            new_file.write_text("forwarder-patch", encoding="utf-8")
+            res = build_patch_pack_nsp(PatchPackOptions(
+                target_switch_dir="demo",
+                files=[(new_file, "data/file.txt")],
+                output_dir=td / "patched",
+                keys_path=keys,
+                compress_lz=False,
+                apply_mode="install_over",
+                base_nsp=base.nsp_path,
+            ))
+            self.assertEqual(res.apply_mode, "install_over")
+            self.assertFalse(res.base_had_payload)
+            self.assertEqual(res.title_id, base.title_id)
+
+            info = inspect_nsp(res.nsp_path, keys_path=keys)
+            try:
+                root = info.extracted_dir
+                demo = root / "romfs" / "payload" / "switch" / "demo"
+                self.assertEqual((demo / "data" / "file.txt").read_text(encoding="utf-8"), "forwarder-patch")
+                self.assertFalse((demo / "demo.nro").exists())
+                self.assertTrue((root / "romfs" / "patchApply").is_file())
+                self.assertFalse((root / "romfs" / "overlayFirst").exists())
+                self.assertEqual(
+                    (root / "romfs" / "nextNroPath").read_text(encoding="utf-8"),
+                    "sdmc:/switch/demo/demo.nro",
+                )
+            finally:
+                shutil.rmtree(info.extracted_dir.parent, ignore_errors=True)
 
     def test_missing_keys(self):
         with tempfile.TemporaryDirectory() as td:

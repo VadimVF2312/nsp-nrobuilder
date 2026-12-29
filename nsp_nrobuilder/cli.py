@@ -182,14 +182,43 @@ def _cmd_patch_pack(args: argparse.Namespace) -> int:
         items.append((Path(pth), Path(pth).name))
     if not items:
         raise ToolError("Укажите файлы для патча: --add LOCAL REL или позиционные файлы.")
+
+    base_raw = (getattr(args, "base_nsp", None) or "").strip()
+    requested_mode = str(getattr(args, "apply_mode", "auto") or "auto").replace("-", "_").lower()
+    if requested_mode == "auto":
+        apply_mode = "install_over" if base_raw else "overlay"
+    elif requested_mode in ("install_over", "overlay", "sd_copy"):
+        apply_mode = requested_mode
+    else:
+        raise ToolError(f"Неизвестный режим применения патча: {args.apply_mode!r}")
+
+    if apply_mode == "install_over":
+        if not base_raw:
+            raise ToolError(
+                "Для режима установки поверх установленного NSP укажите исходный NSP: --base-nsp path\\to\\game.nsp"
+            )
+        if args.title_id and args.title_id.strip():
+            raise ToolError(
+                "В режиме установки поверх NSP Title ID менять нельзя: он должен совпадать с исходным, "
+                "иначе DBI не заменит установленный титул."
+            )
+    else:
+        if base_raw:
+            raise ToolError(
+                "Параметр --base-nsp используется только для режима install-over "
+                "(укажите --apply-mode install-over или auto)."
+            )
+        if not (args.target and args.target.strip()):
+            raise ToolError("Укажите папку игры на SD: --target (например, clx).")
+
     opts = PatchPackOptions(
-        target_switch_dir=args.target,
+        target_switch_dir=args.target or "",
         files=items,
         output_dir=Path(args.output) if args.output else DEFAULT_OUT_DIR,
         title=args.title,
         publisher=args.publisher,
         version=args.version,
-        title_id=args.title_id,
+        title_id=args.title_id if apply_mode != "install_over" else None,
         icon_path=Path(args.icon) if args.icon else None,
         keys_path=Path(args.keys) if args.keys else None,
         next_nro=args.next_nro,
@@ -197,22 +226,36 @@ def _cmd_patch_pack(args: argparse.Namespace) -> int:
         lz_exe=Path(args.lz_exe) if args.lz_exe else None,
         keep_plain=bool(args.keep_plain),
         keep_temp=bool(args.keep_temp),
-        apply_mode=("sd_copy" if str(args.apply_mode).replace("-", "_") == "sd_copy" else "overlay"),
+        apply_mode=apply_mode,
+        base_nsp=Path(base_raw) if base_raw else None,
     )
     result = build_patch_pack_nsp(opts, log=print)
     print()
     print("=" * 60)
-    print("Готово! Патч-NSP собран.")
-    print(f"  Папка:     {result.out_dir}")
-    print(f"  NSP:       {result.nsp_path.name} ({human_size(result.nsp_size)})")
-    print(f"  Title ID:  {result.title_id.upper()}")
-    print(f"  Для игры:  sdmc:/switch/{result.target_switch_dir}/")
-    print(f"  Файлов:    {result.file_count} ({human_size(result.total_bytes)})")
-    print("  Установите NSP через DBI и запустите этот патч-титул.")
-    if (getattr(args, "apply_mode", "overlay") or "overlay").replace("-", "_") == "sd_copy":
-        print("  Режим sd-copy: при запуске файлы скопируются на SD (sdmc:/switch/<папка>/) с заменой.")
+    if result.apply_mode == "install_over":
+        print("Готово! Патч пересобран поверх исходного NSP.")
+        print(f"  Папка:     {result.out_dir}")
+        print(f"  NSP:       {result.nsp_path.name} ({human_size(result.nsp_size)})")
+        print(f"  Title ID:  {result.title_id.upper()} (сохранён от исходного NSP)")
+        print(f"  Для игры:  sdmc:/switch/{result.target_switch_dir}/")
+        print(f"  Файлов:    {result.file_count} ({human_size(result.total_bytes)})")
+        print("  Установите этот NSP через DBI поверх уже установленной игры — DBI заменит титул, файлы заменятся.")
+        if result.base_had_payload:
+            print("  Исходный NSP встроенный (embed): файлы заменены внутри RomFS NSP (overlayFirst — приоритет над старыми копиями на SD).")
+        else:
+            print("  Исходный NSP форвардер: при запуске выбранные файлы копируются на SD с заменой.")
     else:
-        print("  Режим overlay: при запуске файлы подменяются из RomFS (без перезаписи установленного NSP на SD).")
+        print("Готово! Патч-NSP собран.")
+        print(f"  Папка:     {result.out_dir}")
+        print(f"  NSP:       {result.nsp_path.name} ({human_size(result.nsp_size)})")
+        print(f"  Title ID:  {result.title_id.upper()}")
+        print(f"  Для игры:  sdmc:/switch/{result.target_switch_dir}/")
+        print(f"  Файлов:    {result.file_count} ({human_size(result.total_bytes)})")
+        print("  Установите NSP через DBI и запустите этот патч-титул.")
+        if result.apply_mode == "sd_copy":
+            print("  Режим sd-copy: при запуске файлы скопируются на SD (sdmc:/switch/<папка>/) с заменой.")
+        else:
+            print("  Режим overlay: при запуске файлы подменяются из RomFS (без перезаписи установленного NSP на SD).")
     print("=" * 60)
     return 0
 
@@ -348,20 +391,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_patch.add_argument("--keep-temp", action="store_true", help="\u041d\u0435 \u0443\u0434\u0430\u043b\u044f\u0442\u044c \u0432\u0440\u0435\u043c\u0435\u043d\u043d\u0443\u044e \u043f\u0430\u043f\u043a\u0443")
     p_patch.set_defaults(func=_cmd_patch)
 
-    # patch-pack (create update NSP with only selected files)
-    p_pp = sub.add_parser("patch-pack", help="Собрать патч-NSP: только выбранные файлы, которые нужно заменить в sdmc:/switch/<папка_игры>")
-    p_pp.add_argument("--target", required=True, help="Папка игры на SD внутри switch/ (например: clx или switch/clx)")
+    # patch-pack (patch over installed NSP / small separate patch NSP)
+    p_pp = sub.add_parser(
+        "patch-pack",
+        help="Патч для уже установленной игры: пересобрать исходный NSP с заменой файлов (поверх титула) или собрать отдельный патч-NSP",
+    )
+    p_pp.add_argument("--target", help="Папка игры на SD внутри switch/ (например: clx или switch/clx). Для install-over можно не указывать — определится из NSP")
+    p_pp.add_argument("--base-nsp", help="Исходный .nsp для режима install-over: будет пересобран с теми же Title ID/метаданными и заменёнными файлами")
     p_pp.add_argument("--add", action="append", nargs=2, metavar=("LOCAL", "REL"), help="Добавить файл/папку и путь назначения внутри папки игры. Пример: --add C:\\build\\game.nro game.nro")
     p_pp.add_argument("files", nargs="*", help="Доп. локальные файлы (будут положены в корень папки игры по имени файла)")
     p_pp.add_argument("-o", "--output", help=f"Папка вывода (по умолчанию {DEFAULT_OUT_DIR})")
-    p_pp.add_argument("--title", help="Название патч-титула")
-    p_pp.add_argument("--publisher", help="Издатель")
-    p_pp.add_argument("--version", help="Версия")
-    p_pp.add_argument("--title-id", help="Title ID (16 hex)")
+    p_pp.add_argument("--title", help="Название (для install-over пусто = как в исходном NSP)")
+    p_pp.add_argument("--publisher", help="Издатель (для install-over пусто = как в исходном NSP)")
+    p_pp.add_argument("--version", help="Версия (для install-over пусто = как в исходном NSP)")
+    p_pp.add_argument("--title-id", help="Title ID (16 hex; нельзя менять в режиме install-over)")
     p_pp.add_argument("--icon", help="Иконка (JPEG/PNG/...)")
     p_pp.add_argument("--keys", help="Путь к prod.keys")
-    p_pp.add_argument("--next-nro", help="NRO, который запустится с этим патчем (по умолчанию sdmc:/switch/<target>/<target>.nro; укажите точный путь при необходимости)")
-    p_pp.add_argument("--apply-mode", choices=["overlay", "sd-copy"], default="overlay", help="Режим применения: overlay = подмена файлов из RomFS при запуске патча (по умолчанию); sd-copy = скопировать файлы на SD с заменой при запуске патча")
+    p_pp.add_argument("--next-nro", help="NRO, который запустится после применения (в install-over пусто = оставить путь из исходного NSP)")
+    p_pp.add_argument(
+        "--apply-mode",
+        choices=["auto", "install-over", "overlay", "sd-copy"],
+        default="auto",
+        help=(
+            "Режим: auto (по умолчанию) = install-over, если указан --base-nsp, иначе overlay; "
+            "install-over = пересобрать исходный NSP с заменой файлов (установится поверх уже установленного); "
+            "overlay = отдельный патч-титул с RomFS-подменой; "
+            "sd-copy = отдельный патч-титул, копирующий файлы на SD при запуске"
+        ),
+    )
     p_pp.add_argument("--no-lz", action="store_true", help="Не сжимать (по умолчанию сжимается LZ4)")
     p_pp.add_argument("--lz-exe", help="Путь к hacbrewpacklz.exe")
     p_pp.add_argument("--keep-plain", action="store_true", help="Оставить несжатый NSP рядом")

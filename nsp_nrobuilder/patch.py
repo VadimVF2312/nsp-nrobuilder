@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import nacp as nacp_mod
-from .builder import normalize_title_id
+from .builder import _normalize_patch_target, normalize_title_id
 from .errors import ToolError
 from .icon import make_icon, normalize_icon_bytes
 from .keys import Keys, load_keys, write_hacbrewpack_keys
@@ -22,6 +22,7 @@ from .util import (
     noop_progress,
     run_command,
     safe_filename,
+    validate_rel_path,
 )
 
 LZ_NAME_RE = re.compile(r"\[LZ4\]", re.IGNORECASE)
@@ -60,6 +61,12 @@ class PatchOptions:
     compress_lz: bool | None = None  # None = auto
     lz_exe: Path | None = None
     keep_temp: bool = False
+    # "Установить поверх установленного NSP": заменить файлы в RomFS исходного NSP
+    # (romfs/payload/switch/<target>/<rel>) и пересобрать полный NSP с тем же Title ID.
+    install_over: bool = False
+    target_switch_dir: str | None = None
+    target_files: list[tuple[Path, str]] = field(default_factory=list)
+    next_nro: str | None = None
 
 
 @dataclass
@@ -72,6 +79,8 @@ class PatchResult:
     is_lz: bool
     replaced: list[str]
     logs: list[str]
+    target_switch_dir: str | None = None
+    base_had_payload: bool | None = None
 
 
 def _read_text_file(path: Path) -> str | None:
@@ -227,6 +236,107 @@ def _normalize_internal_path(raw: str) -> str:
         # common case: user means romfs path
         p = "romfs/" + p
     return p
+
+
+def _normalize_install_rel(raw: str) -> str:
+    p = (raw or "").replace("\\", "/").strip()
+    while p.startswith("/"):
+        p = p[1:]
+    if not p:
+        raise ToolError("Пустой относительный путь файла внутри папки игры.")
+    return validate_rel_path(p)
+
+
+def _normalize_next_nro(value: str) -> str:
+    raw = (value or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    if raw.lower().startswith("sdmc:/"):
+        return raw
+    raw = raw.lstrip("/")
+    if raw.lower().startswith("switch/"):
+        return "sdmc:/" + raw
+    return "sdmc:/switch/" + raw
+
+
+def _detect_install_target(
+    extracted: Path,
+    requested_raw: str | None,
+    next_nro_path: str | None,
+    main_nro_internal: str | None,
+) -> tuple[str, bool]:
+    """Определяет папку игры (sdmc:/switch/<target>) и есть ли в NSP её payload."""
+    payload_switch = extracted / "romfs" / "payload" / "switch"
+    top_dirs: list[str] = []
+    if payload_switch.is_dir():
+        top_dirs = sorted(p.name for p in payload_switch.iterdir() if p.is_dir())
+
+    derived: str | None = None
+    if len(top_dirs) == 1:
+        derived = top_dirs[0]
+    if derived is None and main_nro_internal:
+        prefix = "romfs/payload/switch/"
+        if main_nro_internal.startswith(prefix):
+            parts = main_nro_internal[len(prefix):].split("/")
+            if len(parts) >= 2:
+                derived = parts[0]
+    if derived is None and next_nro_path:
+        raw = next_nro_path.strip().replace("\\", "/")
+        if raw.lower().startswith("sdmc:/switch/"):
+            parts = [p for p in raw[len("sdmc:/switch/"):].strip("/").split("/") if p]
+            if len(parts) >= 2:
+                derived = parts[0]
+
+    req = _normalize_patch_target(requested_raw) if (requested_raw and requested_raw.strip()) else None
+    if req and derived and req != derived:
+        req_dir = payload_switch / req
+        if payload_switch.is_dir():
+            if not req_dir.exists():
+                raise ToolError(
+                    f"В исходном NSP данные игры находятся в sdmc:/switch/{derived}/, "
+                    f"а указана папка sdmc:/switch/{req}/. Укажите правильную папку или оставьте поле пустым."
+                )
+        elif not req.startswith(derived + "/"):
+            raise ToolError(
+                f"По данным исходного NSP папка игры на SD: sdmc:/switch/{derived}/. "
+                f"Указана другая папка: {req}."
+            )
+
+    target = req or derived
+    if not target:
+        raise ToolError(
+            "Не удалось определить папку игры в sdmc:/switch/ из исходного NSP. "
+            "Укажите папку игры вручную (например: clx)."
+        )
+    target = _normalize_patch_target(target)
+    had_payload = (payload_switch / target).is_dir()
+    return target, had_payload
+
+
+def _apply_install_target_files(
+    extracted: Path,
+    target: str,
+    files: list[tuple[Path, str]],
+    *,
+    log: LogFn,
+) -> list[str]:
+    done: list[str] = []
+    for local_path, rel_raw in files:
+        src = Path(local_path)
+        if not src.is_file():
+            raise ToolError(f"Локальный файл для замены не найден: {src}")
+        rel = _normalize_install_rel(rel_raw)
+        internal = f"romfs/payload/switch/{target}/{rel}"
+        dst = extracted / Path(internal)
+        if dst.exists() and dst.is_dir():
+            raise ToolError(f"В NSP по пути {internal} находится папка, а не файл.")
+        existed = dst.exists()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        verb = "заменён" if existed else "добавлен"
+        log(f"  {verb}: {internal}  <=  {src.name} ({human_size(src.stat().st_size)})")
+        done.append(internal)
+    return done
 
 
 def _apply_replacements(extracted: Path, replacements: list[tuple[str, Path]], *, log: LogFn) -> list[str]:
@@ -390,8 +500,24 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
             say(f"nextNroPath: {next_nro_path}")
         if main_nro_internal:
             say(f"Основной NRO в NSP: {main_nro_internal}")
+        elif opts.install_over:
+            say("Основной NRO внутри RomFS не найден (похоже на форвардер: данные игры лежат на SD).")
         else:
             say("Основной NRO внутри RomFS не найден (возможно форвардер без payload) — замена --replace-nro недоступна.")
+
+        install_target: str | None = None
+        base_had_payload: bool | None = None
+        if opts.install_over:
+            install_target, base_had_payload = _detect_install_target(
+                extracted, opts.target_switch_dir, next_nro_path, main_nro_internal
+            )
+            say(f"Папка игры на SD: sdmc:/switch/{install_target}")
+            if not opts.target_files:
+                raise ToolError("Для установки патча поверх NSP не выбрано ни одного файла для замены.")
+            if base_had_payload:
+                say("Исходный NSP содержит встроенные данные игры (embed) — заменяю файлы внутри NSP.")
+            else:
+                say("Исходный NSP не содержит встроенных данных (форвардер) — выбранные файлы будут скопированы на SD при запуске.")
 
         prog_fn(0.25, "Применение изменений...")
         replaced: list[str] = []
@@ -421,9 +547,47 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
         if opts.remove_files:
             replaced += _apply_removals(extracted, opts.remove_files, log=say)
 
+        # install-over patch: replace files inside the target folder of this NSP
+        if opts.install_over and install_target:
+            prog_fn(0.28, "Замена файлов в NSP...")
+            replaced += _apply_install_target_files(extracted, install_target, opts.target_files, log=say)
+
+            if opts.next_nro and opts.next_nro.strip():
+                nn = _normalize_next_nro(opts.next_nro)
+                if not nn:
+                    raise ToolError("Пустой путь NRO для запуска.")
+                (extracted / "romfs" / "nextNroPath").write_bytes(nn.encode("utf-8"))
+                argv = f'"{nn}"' if (" " in nn or "\t" in nn) else nn
+                (extracted / "romfs" / "nextArgv").write_bytes(argv.encode("utf-8"))
+                replaced += ["romfs/nextNroPath", "romfs/nextArgv"]
+                next_nro_path = nn
+                say(f"  запуск после установки: {nn}")
+
+            if not base_had_payload:
+                # Исходный NSP — форвардер (данные на SD). Маркер patchApply заставит
+                # загрузчик при запуске скопировать эти файлы в sdmc:/switch/... поверх
+                # существующих, чтобы старые копии на SD не перекрыли замену.
+                (extracted / "romfs" / "patchApply").write_bytes(b"1")
+                replaced.append("romfs/patchApply")
+                say("Добавлен маркер patchApply: при первом запуске файлы будут записаны на SD с заменой.")
+            else:
+                # Встроенный NSP: чтобы заменённые файлы (в т.ч. основной NRO) не перекрылись
+                # старыми копиями на SD, включаем режим RomFS-first для чтения payload.
+                (extracted / "romfs" / "overlayFirst").write_bytes(b"1")
+                replaced.append("romfs/overlayFirst")
+                say("Добавлен маркер overlayFirst: заменённые файлы из RomFS имеют приоритет над старыми копиями на SD.")
+                say("Файлы заменены внутри RomFS NSP. После установки NSP поверх старого титула они заменят исходные.")
+
         # metadata/icon
         meta_changed = any([opts.title, opts.publisher, opts.version, opts.title_id, opts.icon_path])
-        if meta_changed or opts.replace_nro is not None or opts.replacements or opts.add_files or opts.remove_files:
+        if (
+            meta_changed
+            or opts.install_over
+            or opts.replace_nro is not None
+            or opts.replacements
+            or opts.add_files
+            or opts.remove_files
+        ):
             # always normalize/preserve metadata; apply overrides if provided
             prog_fn(0.35, "Обновление метаданных...")
             tid_new, title_new, publisher_new, version_new = _patch_metadata(
@@ -531,6 +695,8 @@ def patch_nsp(opts: PatchOptions, *, log: LogFn | None = None, progress: Progres
             is_lz=final_is_lz,
             replaced=replaced,
             logs=logs,
+            target_switch_dir=install_target,
+            base_had_payload=base_had_payload,
         )
     finally:
         if opts.keep_temp:

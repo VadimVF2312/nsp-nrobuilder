@@ -250,7 +250,10 @@ class MainWindow(tk.Tk):
         patch_sec.columnconfigure(1, weight=1)
         ttk.Label(
             patch_sec,
-            text="??????? ????????? ????-NSP ?????? ? ?????????? ???????: RomFS-??????? (??????? ??? ??????? ?????) ??? ??????????? ?? SD ? ???????.",
+            text=(
+                "Пересобрать исходный NSP с заменой выбранных файлов (установится поверх уже установленного, "
+                "Title ID сохраняется) или собрать отдельный патч-NSP: RomFS-оверлей / копирование на SD."
+            ),
             foreground=MUTED,
             wraplength=860,
             justify="left",
@@ -738,7 +741,8 @@ class MainWindow(tk.Tk):
     def _open_patch_pack_dialog(self) -> None:
         keys = self.var_keys.get().strip() or None
         default_target = (self.port.port_name or "").strip() if self.port else ""
-        PatchPackDialog(self, keys_path=keys, default_target=default_target)
+        initial_base = self.result.nsp_path if self.result else None
+        PatchPackDialog(self, keys_path=keys, default_target=default_target, initial_base_nsp=initial_base)
 
     def _open_update_dialog(self) -> None:
         UpdateDialog(self)
@@ -1721,16 +1725,25 @@ class UpdateDialog(tk.Toplevel):
 # ---------------------------------------------------------------------------
 
 class PatchPackDialog(tk.Toplevel):
-    def __init__(self, parent: MainWindow, *, keys_path: str | None = None, default_target: str = "") -> None:
+    def __init__(
+        self,
+        parent: MainWindow,
+        *,
+        keys_path: str | None = None,
+        default_target: str = "",
+        initial_base_nsp: Path | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.title("Патч — NSP с файлами для замены (RomFS / SD)")
+        self.title("Патч — установка поверх NSP / патч-NSP")
         self.transient(parent)
         self.parent_window = parent
         self._queue: queue.Queue = queue.Queue()
         self._closing = False
         self._busy = False
         self._items: list[tuple[str, str]] = []  # (local_path, rel_inside_target)
+        self._target_hint = default_target
 
+        self.var_base_nsp = tk.StringVar(value=str(initial_base_nsp) if initial_base_nsp else "")
         self.var_target = tk.StringVar(value=default_target)
         self.var_title = tk.StringVar(value=(f"{default_target} Patch" if default_target else ""))
         self.var_publisher = tk.StringVar(value="nsp-nrobuilder")
@@ -1742,10 +1755,13 @@ class PatchPackDialog(tk.Toplevel):
         self.var_icon = tk.StringVar()
         self.var_compress = tk.BooleanVar(value=True)
         self.var_keep_plain = tk.BooleanVar(value=False)
-        self.var_status = tk.StringVar(value="Укажите папку игры на SD и добавьте файлы, которые нужно подменить в RomFS.")
+        self.var_apply_mode = tk.StringVar(value=("install_over" if initial_base_nsp else "overlay"))
+        self.var_status = tk.StringVar(value="Добавьте файлы для замены и укажите исходный NSP или папку игры.")
         self.var_progress = tk.DoubleVar(value=0.0)
 
         self._build_ui()
+        self._on_mode_changed()
+        self.var_apply_mode.trace_add("write", lambda *_a: self._on_mode_changed())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(60, self._poll)
 
@@ -1762,38 +1778,72 @@ class PatchPackDialog(tk.Toplevel):
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(3, weight=1)
-        outer.rowconfigure(6, weight=1)
+        outer.rowconfigure(7, weight=1)
 
         ttk.Label(
             outer,
             text=(
-                "Создаёт небольшой патч-NSP только с выбранными файлами. Можно выбрать режим: "
-                "RomFS-оверлей (подмена файлов только при запуске патча) или копирование на SD с заменой (файлы реально записываются в sdmc:/switch/<папка>/). "
-                "Установите NSP через DBI и запустите патч-титул."
+                "Режим «поверх установленного NSP»: берёт исходный NSP, заменяет в нём выбранные файлы "
+                "(romfs/payload/switch/<папка>/...) и пересобирает полный NSP с тем же Title ID — установите его через DBI "
+                "поверх уже установленной игры, файлы заменятся. Также доступны отдельные патч-титулы: RomFS-оверлей и копирование на SD."
             ),
             wraplength=860, foreground=ACCENT, justify="left",
         ).grid(row=0, column=0, sticky="w")
 
+        base = ttk.LabelFrame(outer, text="Исходный NSP (для установки поверх уже установленного)", padding=6)
+        base.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        base.columnconfigure(1, weight=1)
+        ttk.Label(base, text="Исходный .nsp:").grid(row=0, column=0, sticky="w")
+        self.entry_base_nsp = ttk.Entry(base, textvariable=self.var_base_nsp)
+        self.entry_base_nsp.grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        self.btn_browse_base = ttk.Button(base, text="Выбрать...", command=self._browse_base_nsp)
+        self.btn_browse_base.grid(row=0, column=2)
+        ttk.Label(
+            base,
+            text="Тот NSP, который уже установлен на Switch (или из которого собран титул). Title ID/версия/иконка сохранятся.",
+            foreground=MUTED,
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
         tgt = ttk.LabelFrame(outer, text="Игра на SD (куда применять патч)", padding=6)
-        tgt.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        tgt.grid(row=2, column=0, sticky="ew", pady=(6, 0))
         tgt.columnconfigure(1, weight=1)
         ttk.Label(tgt, text="Папка в sdmc:/switch/:").grid(row=0, column=0, sticky="w")
         self.entry_target = ttk.Entry(tgt, textvariable=self.var_target)
         self.entry_target.grid(row=0, column=1, sticky="ew", padx=(4, 4))
-        ttk.Label(tgt, text="например: clx  (или switch/clx)", foreground=MUTED).grid(row=0, column=2, sticky="w")
+        self.lbl_target_hint = ttk.Label(tgt, text="например: clx  (или switch/clx)", foreground=MUTED)
+        self.lbl_target_hint.grid(row=0, column=2, sticky="w")
         ttk.Label(tgt, text="Запустить NRO (цель):").grid(row=1, column=0, sticky="w", pady=(4, 0))
         ttk.Entry(tgt, textvariable=self.var_next_nro).grid(row=1, column=1, sticky="ew", padx=(4, 4), pady=(4, 0))
-        ttk.Label(tgt, text="пусто = sdmc:/switch/<папка>/<папка>.nro (укажите точный NRO игры!)", foreground=MUTED).grid(row=1, column=2, sticky="w", pady=(4, 0))
+        self.lbl_next_hint = ttk.Label(tgt, text="пусто = sdmc:/switch/<папка>/<папка>.nro (укажите точный NRO игры!)", foreground=MUTED)
+        self.lbl_next_hint.grid(row=1, column=2, sticky="w", pady=(4, 0))
 
-        self.var_apply_mode = tk.StringVar(value="overlay")
         mode_row = ttk.Frame(tgt)
         mode_row.grid(row=2, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        ttk.Label(mode_row, text="Режим применения:").pack(side="left")
-        ttk.Radiobutton(mode_row, text="RomFS-оверлей (только при запуске этого патча)", variable=self.var_apply_mode, value="overlay").pack(side="left", padx=(8, 0))
-        ttk.Radiobutton(mode_row, text="Скопировать на SD с заменой (применится к игре)", variable=self.var_apply_mode, value="sd_copy").pack(side="left", padx=(8, 0))
+        ttk.Label(mode_row, text="Режим:").pack(side="left")
+        self.rb_install_over = ttk.Radiobutton(
+            mode_row,
+            text="Пересобрать исходный NSP (установится поверх уже установленного)",
+            variable=self.var_apply_mode,
+            value="install_over",
+        )
+        self.rb_install_over.pack(side="left", padx=(8, 0))
+        self.rb_overlay = ttk.Radiobutton(
+            mode_row,
+            text="Отдельный патч-титул: RomFS-оверлей",
+            variable=self.var_apply_mode,
+            value="overlay",
+        )
+        self.rb_overlay.pack(side="left", padx=(8, 0))
+        self.rb_sd_copy = ttk.Radiobutton(
+            mode_row,
+            text="Отдельный патч-титул: копировать на SD с заменой",
+            variable=self.var_apply_mode,
+            value="sd_copy",
+        )
+        self.rb_sd_copy.pack(side="left", padx=(8, 0))
 
-        files_box = ttk.LabelFrame(outer, text="Файлы для подмены в RomFS (будут помещены в патч-NSP)", padding=6)
-        files_box.grid(row=2, column=0, sticky="nsew", pady=(6, 0))
+        files_box = ttk.LabelFrame(outer, text="Файлы для замены (путь — относительно папки игры на SD)", padding=6)
+        files_box.grid(row=3, column=0, sticky="nsew", pady=(6, 0))
         files_box.columnconfigure(0, weight=1)
         files_box.rowconfigure(0, weight=1)
         cols = ("local", "rel")
@@ -1814,18 +1864,22 @@ class PatchPackDialog(tk.Toplevel):
         ttk.Button(fbtns, text="Очистить", command=self._clear_items).pack(fill="x", pady=(4, 0))
         ttk.Label(files_box, text="Подсказка: можно добавить папку целиком. Путь назначения — куда положить внутри папки игры (например: data или game.nro).", foreground=MUTED, wraplength=860, justify="left").grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
-        meta = ttk.LabelFrame(outer, text="Метаданные патч-NSP (можно оставить по умолчанию)", padding=6)
-        meta.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        meta = ttk.LabelFrame(outer, text="Метаданные (для режима «поверх NSP» пусто = как в исходном NSP)", padding=6)
+        meta.grid(row=4, column=0, sticky="ew", pady=(6, 0))
         meta.columnconfigure(1, weight=1)
         meta.columnconfigure(3, weight=1)
         ttk.Label(meta, text="Название:").grid(row=0, column=0, sticky="w")
-        ttk.Entry(meta, textvariable=self.var_title).grid(row=0, column=1, sticky="ew", padx=(4, 8))
+        self.entry_title = ttk.Entry(meta, textvariable=self.var_title)
+        self.entry_title.grid(row=0, column=1, sticky="ew", padx=(4, 8))
         ttk.Label(meta, text="Версия:").grid(row=0, column=2, sticky="w")
-        ttk.Entry(meta, textvariable=self.var_version).grid(row=0, column=3, sticky="ew", padx=(4, 0))
+        self.entry_version = ttk.Entry(meta, textvariable=self.var_version)
+        self.entry_version.grid(row=0, column=3, sticky="ew", padx=(4, 0))
         ttk.Label(meta, text="Издатель:").grid(row=1, column=0, sticky="w", pady=(4, 0))
-        ttk.Entry(meta, textvariable=self.var_publisher).grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=(4, 0))
+        self.entry_publisher = ttk.Entry(meta, textvariable=self.var_publisher)
+        self.entry_publisher.grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=(4, 0))
         ttk.Label(meta, text="Title ID:").grid(row=1, column=2, sticky="w", pady=(4, 0))
-        ttk.Entry(meta, textvariable=self.var_title_id).grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=(4, 0))
+        self.entry_title_id = ttk.Entry(meta, textvariable=self.var_title_id)
+        self.entry_title_id.grid(row=1, column=3, sticky="ew", padx=(4, 0), pady=(4, 0))
         ttk.Label(meta, text="Иконка (опц.):").grid(row=2, column=0, sticky="w", pady=(4, 0))
         icon_row = ttk.Frame(meta)
         icon_row.grid(row=2, column=1, columnspan=3, sticky="ew", pady=(4, 0))
@@ -1834,7 +1888,7 @@ class PatchPackDialog(tk.Toplevel):
         ttk.Button(icon_row, text="Выбрать...", command=self._browse_icon).grid(row=0, column=1)
 
         out = ttk.LabelFrame(outer, text="Сборка", padding=6)
-        out.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        out.grid(row=5, column=0, sticky="ew", pady=(6, 0))
         out.columnconfigure(1, weight=1)
         ttk.Label(out, text="prod.keys:").grid(row=0, column=0, sticky="w")
         kr = ttk.Frame(out)
@@ -1854,21 +1908,24 @@ class PatchPackDialog(tk.Toplevel):
         ttk.Checkbutton(opts, text="Оставить несжатый NSP рядом", variable=self.var_keep_plain).pack(side="left", padx=(12, 0))
 
         logf = ttk.LabelFrame(outer, text="Журнал", padding=3)
-        logf.grid(row=6, column=0, sticky="nsew", pady=(6, 0))
+        logf.grid(row=7, column=0, sticky="nsew", pady=(6, 0))
         logf.columnconfigure(0, weight=1)
         logf.rowconfigure(0, weight=1)
         self.txt_log = ScrolledText(logf, height=8, state="disabled", wrap="word", font=("Consolas", 9))
         self.txt_log.grid(row=0, column=0, sticky="nsew")
         bottom = ttk.Frame(outer)
-        bottom.grid(row=7, column=0, sticky="ew", pady=(6, 0))
+        bottom.grid(row=8, column=0, sticky="ew", pady=(6, 0))
         bottom.columnconfigure(1, weight=1)
         self.btn_build = ttk.Button(bottom, text="Собрать патч-NSP", command=self._start)
         self.btn_build.grid(row=0, column=0, ipadx=8)
         ttk.Button(bottom, text="Закрыть", command=self._on_close).grid(row=0, column=2)
         self.progress = ttk.Progressbar(outer, variable=self.var_progress, maximum=1.0)
-        self.progress.grid(row=8, column=0, sticky="ew", pady=(4, 0))
-        ttk.Label(outer, textvariable=self.var_status, foreground="#333333").grid(row=9, column=0, sticky="w", pady=(2, 0))
-        self._log("Выберите режим: RomFS-оверлей (подмена файлов только при запуске патча) или копирование на SD с заменой (файлы запишутся в sdmc:/switch/<папка>/).")
+        self.progress.grid(row=9, column=0, sticky="ew", pady=(4, 0))
+        ttk.Label(outer, textvariable=self.var_status, foreground="#333333").grid(row=10, column=0, sticky="w", pady=(2, 0))
+        self._log(
+            "Режим «поверх NSP»: выберите исходный .nsp, добавьте файлы для замены — получится полный NSP с тем же Title ID, "
+            "который ставится через DBI поверх уже установленной игры. Отдельные патч-титулы (RomFS-оверлей / SD) — как вариант."
+        )
 
     def _log(self, msg: str) -> None:
         if self._closing:
@@ -1969,6 +2026,53 @@ class PatchPackDialog(tk.Toplevel):
         self._items.clear()
         self._refresh_tree()
 
+    def _on_mode_changed(self) -> None:
+        mode = self.var_apply_mode.get() or "overlay"
+        try:
+            if mode == "install_over":
+                # Чтобы по умолчанию сохранить метаданные исходного NSP, убираем шаблонные значения.
+                if self.var_title.get().strip() in ("", f"{self._target_hint} Patch".strip()):
+                    self.var_title.set("")
+                if self.var_publisher.get().strip() == "nsp-nrobuilder":
+                    self.var_publisher.set("")
+                if self.var_version.get().strip() == "1.0.0":
+                    self.var_version.set("")
+                self.var_title_id.set("")
+                self.entry_title_id.configure(state="disabled")
+                self.lbl_target_hint.configure(text="пусто = определится из исходного NSP")
+                self.lbl_next_hint.configure(text="пусто = оставить путь запуска из исходного NSP")
+                self.btn_build.configure(text="Собрать NSP поверх установленного")
+                self.var_status.set("Режим «поверх NSP»: укажите исходный NSP и файлы для замены.")
+            else:
+                if not self.var_title.get().strip():
+                    hint = self.var_target.get().strip() or self._target_hint
+                    if hint:
+                        self.var_title.set(f"{hint} Patch")
+                if not self.var_publisher.get().strip():
+                    self.var_publisher.set("nsp-nrobuilder")
+                if not self.var_version.get().strip():
+                    self.var_version.set("1.0.0")
+                self.entry_title_id.configure(state="normal")
+                self.lbl_target_hint.configure(text="например: clx  (или switch/clx)")
+                self.lbl_next_hint.configure(text="пусто = sdmc:/switch/<папка>/<папка>.nro (укажите точный NRO игры!)")
+                self.btn_build.configure(text="Собрать патч-NSP")
+                self.var_status.set(
+                    "Режим отдельного патч-титула: укажите папку игры в sdmc:/switch/ и файлы для замены."
+                )
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _browse_base_nsp(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Выберите исходный NSP (который установлен на Switch)",
+            filetypes=[("NSP", "*.nsp"), ("Все файлы", "*.*")],
+            parent=self,
+        )
+        if path:
+            self.var_base_nsp.set(path)
+            if self.var_apply_mode.get() != "install_over":
+                self.var_apply_mode.set("install_over")
+
     def _browse_keys(self) -> None:
         path = filedialog.askopenfilename(title="Выберите prod.keys", filetypes=[("Keys", "*.keys *.dat *.txt"), ("Все файлы", "*.*")], parent=self)
         if path:
@@ -1999,8 +2103,21 @@ class PatchPackDialog(tk.Toplevel):
     def _start(self) -> None:
         if self._busy:
             return
+        mode = (self.var_apply_mode.get() or "overlay")
         target = self.var_target.get().strip()
-        if not target:
+        base_raw = self.var_base_nsp.get().strip()
+        if mode == "install_over":
+            if not base_raw:
+                messagebox.showwarning(
+                    "Патч",
+                    "Для установки поверх уже установленного NSP выберите исходный .nsp (поле «Исходный .nsp»).",
+                    parent=self,
+                )
+                return
+            if not Path(base_raw).is_file():
+                messagebox.showerror("Патч", f"Исходный NSP не найден:\n{base_raw}", parent=self)
+                return
+        elif not target:
             messagebox.showwarning("Патч", "Укажите папку игры в sdmc:/switch/ (например: clx).", parent=self)
             return
         if not self._items:
@@ -2022,20 +2139,23 @@ class PatchPackDialog(tk.Toplevel):
             title=self.var_title.get().strip() or None,
             publisher=self.var_publisher.get().strip() or None,
             version=self.var_version.get().strip() or None,
-            title_id=self.var_title_id.get().strip() or None,
+            title_id=(None if mode == "install_over" else (self.var_title_id.get().strip() or None)),
             icon_path=Path(self.var_icon.get().strip()) if self.var_icon.get().strip() else None,
             keys_path=Path(keys),
             next_nro=self.var_next_nro.get().strip() or None,
             compress_lz=bool(self.var_compress.get()),
             lz_exe=self.parent_window.lz_exe,
             keep_plain=bool(self.var_keep_plain.get()),
-            apply_mode=(self.var_apply_mode.get() or "overlay"),
+            apply_mode=mode,
+            base_nsp=Path(base_raw) if base_raw else None,
         )
         self.txt_log.configure(state="normal")
         self.txt_log.delete("1.0", "end")
         self.txt_log.configure(state="disabled")
         self.var_progress.set(0.0)
-        self.var_status.set("Сборка патч-NSP...")
+        self.var_status.set(
+            "Пересборка исходного NSP с заменой файлов..." if mode == "install_over" else "Сборка патч-NSP..."
+        )
         self._set_busy(True)
         def worker() -> None:
             try:
@@ -2064,23 +2184,44 @@ class PatchPackDialog(tk.Toplevel):
                     self._set_busy(False)
                     self.var_progress.set(1.0)
                     self.var_status.set(f"Готово: {result.nsp_path.name}")
-                    msg = (
-                        "Патч-NSP собран:\n"
-                        f"{result.nsp_path}\n\n"
-                        f"Файлов: {result.file_count}\n"
-                        f"Для игры: sdmc:/switch/{result.target_switch_dir}/\n\n"
-                        "Дальше: установите NSP через DBI.\n"
-                    )
-                    if (self.var_apply_mode.get() or "overlay") == "sd_copy":
-                        msg += (
-                            "Режим: копирование на SD с заменой. Запустите этот патч-титул один раз — "
-                            "файлы скопируются в sdmc:/switch/<папка>/ и заменят существующие."
+                    if result.apply_mode == "install_over":
+                        msg = (
+                            "NSP для установки поверх уже установленного готов:\n"
+                            f"{result.nsp_path}\n\n"
+                            f"Файлов заменено/добавлено: {result.file_count}\n"
+                            f"Title ID: {result.title_id.upper()} (сохранён от исходного NSP)\n"
+                            f"Для игры: sdmc:/switch/{result.target_switch_dir}/\n\n"
+                            "Дальше: установите этот NSP через DBI поверх уже установленной игры — "
+                            "DBI заменит титул, выбранные файлы заменятся.\n"
                         )
+                        if result.base_had_payload:
+                            msg += (
+                                "\nИсходный NSP встроенный: файлы заменены внутри RomFS. Добавлен маркер overlayFirst — "
+                                "файлы из NSP теперь читаются раньше старых копий на SD, замена применяется сразу."
+                            )
+                        else:
+                            msg += (
+                                "\nИсходный NSP форвардер: при первом запуске игры выбранные файлы будут записаны "
+                                "на SD в sdmc:/switch/<папка>/ с заменой старых (маркер patchApply)."
+                            )
                     else:
-                        msg += (
-                            "Режим: RomFS-оверлей. Запускайте этот патч-титул — он подменит только выбранные файлы из RomFS "
-                            "(остальные файлы останутся на SD). Он не перезаписывает уже установленный NSP-файл на SD."
+                        msg = (
+                            "Патч-NSP собран:\n"
+                            f"{result.nsp_path}\n\n"
+                            f"Файлов: {result.file_count}\n"
+                            f"Для игры: sdmc:/switch/{result.target_switch_dir}/\n\n"
+                            "Дальше: установите NSP через DBI.\n"
                         )
+                        if result.apply_mode == "sd_copy":
+                            msg += (
+                                "Режим: копирование на SD с заменой. Запустите этот патч-титул один раз — "
+                                "файлы скопируются в sdmc:/switch/<папка>/ и заменят существующие."
+                            )
+                        else:
+                            msg += (
+                                "Режим: RomFS-оверлей. Запускайте этот патч-титул — он подменит только выбранные файлы из RomFS "
+                                "(остальные файлы останутся на SD). Он не перезаписывает уже установленный NSP-файл на SD."
+                            )
                     messagebox.showinfo("Патч-NSP готов", msg, parent=self)
                     try:
                         open_path_in_explorer(result.out_dir)
